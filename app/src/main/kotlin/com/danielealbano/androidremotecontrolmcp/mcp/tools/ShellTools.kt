@@ -36,7 +36,14 @@ class ShellRunHandler(
         val mark = context.timeSource.markNow()
         val config = context.settingsRepository.getServerConfig().shellConfig
         val params = ShellToolParams.run(arguments, config, background)
-        val request = ShellAuthorizationRequest(params.launch.command, params.justification, params.elevated)
+        val request =
+            ShellAuthorizationRequest(
+                command = params.launch.command,
+                justification = params.justification,
+                elevated = params.elevated,
+                envs = params.launch.envs,
+                workdir = params.launch.workdir,
+            )
         val budgetMs = config.limit(ShellLimit.FOREGROUND_WAIT_SECONDS) * MILLIS_PER_SECOND
         val grant = context.authorizer.authorize(request, config, budgetMs)
         val launch = params.launch.copy(elevation = grant?.let { ShellElevation(params.justification, it) })

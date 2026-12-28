@@ -42,7 +42,7 @@ package com.danielealbano.androidremotecontrolmcp.data.model
  * @property allowUnverifiedHttpsCerts Whether unverified HTTPS certs are accepted for downloads.
  * @property blockLocalNetworkDownloads Whether `download_from_url` refuses to connect to local network addresses
  *   (loopback, unspecified, private LAN, link-local, CGNAT and IPv6 unique-local, including their
- *   IPv4-mapped / IPv4-compatible IPv6 forms). Off by default.
+ *   IPv4-mapped / IPv4-compatible IPv6 forms). On by default to prevent SSRF.
  * @property downloadTimeoutSeconds Download timeout in seconds.
  * @property deviceSlug Optional device identifier slug for tool name prefix
  *   (letters, digits, underscores; max 20 chars).
@@ -84,7 +84,7 @@ data class ServerConfig(
     val fileSizeLimitMb: Int = DEFAULT_FILE_SIZE_LIMIT_MB,
     val allowHttpDownloads: Boolean = false,
     val allowUnverifiedHttpsCerts: Boolean = false,
-    val blockLocalNetworkDownloads: Boolean = false,
+    val blockLocalNetworkDownloads: Boolean = true,
     val downloadTimeoutSeconds: Int = DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
     val deviceSlug: String = "",
     val oauthEnabled: Boolean = true,

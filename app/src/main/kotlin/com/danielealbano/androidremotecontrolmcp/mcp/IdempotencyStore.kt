@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -66,6 +67,7 @@ class IdempotencyStore internal constructor(
     }
 
     private data class EntryKey(
+        val callerId: String,
         val toolName: String,
         val key: String,
     )
@@ -107,7 +109,8 @@ class IdempotencyStore internal constructor(
         arguments: JsonObject,
         block: suspend (markStarted: () -> Boolean) -> CallToolResult,
     ): CallToolResult {
-        val joined = join(EntryKey(toolName, key), fingerprintOf(arguments), block)
+        val callerId = currentCoroutineContext()[McpCaller]?.id ?: McpCaller.OPEN
+        val joined = join(EntryKey(callerId, toolName, key), fingerprintOf(arguments), block)
         val outcome =
             joined.recorded ?: try {
                 joined.entry.result.await()

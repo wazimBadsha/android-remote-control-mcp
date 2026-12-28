@@ -30,6 +30,7 @@ class NotificationProviderImpl
             val notifications =
                 service
                     .getNotifications()
+                    .filterNot(::isOwnPackage)
                     .let { list ->
                         if (packageName != null) {
                             list.filter { sbn -> sbn.packageName == packageName }
@@ -46,7 +47,7 @@ class NotificationProviderImpl
         override suspend fun openNotification(notificationId: String): Result<Unit> {
             val service = requireService()
             val sbn =
-                service.getNotifications().firstOrNull {
+                service.getNotifications().filterNot(::isOwnPackage).firstOrNull {
                     computeNotificationHash(it.key) == notificationId
                 } ?: return Result.failure(IllegalArgumentException("Notification not found: $notificationId"))
             val pendingIntent =
@@ -63,7 +64,7 @@ class NotificationProviderImpl
         override suspend fun dismissNotification(notificationId: String): Result<Unit> {
             val service = requireService()
             val sbn =
-                service.getNotifications().firstOrNull {
+                service.getNotifications().filterNot(::isOwnPackage).firstOrNull {
                     computeNotificationHash(it.key) == notificationId
                 } ?: return Result.failure(IllegalArgumentException("Notification not found: $notificationId"))
             return try {
@@ -82,7 +83,7 @@ class NotificationProviderImpl
         ): Result<Unit> {
             val service = requireService()
             val sbn =
-                service.getNotifications().firstOrNull {
+                service.getNotifications().filterNot(::isOwnPackage).firstOrNull {
                     computeNotificationHash(it.key) == notificationId
                 } ?: return Result.failure(IllegalArgumentException("Notification not found: $notificationId"))
             return try {
@@ -143,9 +144,12 @@ class NotificationProviderImpl
             McpNotificationListenerService.instance
                 ?: error("Notification listener service not available")
 
+        private fun isOwnPackage(sbn: StatusBarNotification): Boolean = sbn.packageName == context.packageName
+
         private fun findActionByHash(actionId: String): Pair<StatusBarNotification, Notification.Action>? {
             val service = requireService()
             for (sbn in service.getNotifications()) {
+                if (isOwnPackage(sbn)) continue
                 val actions = sbn.notification.actions ?: continue
                 for ((index, action) in actions.withIndex()) {
                     if (computeActionHash(sbn.key, index) == actionId) {

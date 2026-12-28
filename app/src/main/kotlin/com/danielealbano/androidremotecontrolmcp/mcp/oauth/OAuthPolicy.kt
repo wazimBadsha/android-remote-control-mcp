@@ -200,5 +200,9 @@ private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "::1")
 /** An `http` redirect to `localhost`, `127.0.0.1` or `[::1]` (any or no port), compared via [URI.host] exactly. */
 private fun URI?.isLoopbackRedirect(): Boolean {
     val host = this?.host?.removePrefix("[")?.removeSuffix("]")
-    return this != null && scheme == "http" && host in LOOPBACK_HOSTS
+    return this != null &&
+        scheme == "http" &&
+        host in LOOPBACK_HOSTS &&
+        rawUserInfo == null &&
+        rawFragment == null
 }

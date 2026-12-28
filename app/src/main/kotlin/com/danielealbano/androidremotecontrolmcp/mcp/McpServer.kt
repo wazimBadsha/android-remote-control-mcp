@@ -17,6 +17,7 @@ import com.danielealbano.androidremotecontrolmcp.services.tunnel.TunnelTlsContex
 import com.danielealbano.androidremotecontrolmcp.services.tunnel.TunnelTlsMaterial
 import com.danielealbano.androidremotecontrolmcp.utils.NetworkUtils
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.engine.EmbeddedServer
@@ -25,6 +26,7 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
 import io.ktor.server.netty.Netty
 import io.ktor.server.netty.NettyApplicationEngine
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondText
@@ -96,6 +98,14 @@ class McpServer(
     /** Test seam: runs between the bind probes and the start of the listeners. */
     internal var afterBindProbes: () -> Unit = {}
     private val running = AtomicBoolean(false)
+
+    @Volatile
+    private var liveAuthConfig: ServerConfig = config
+
+    /** Atomically updates auth toggles and expected Bearer token without requiring a server restart. */
+    fun updateAuthConfig(updated: ServerConfig) {
+        liveAuthConfig = updated
+    }
 
     private val accessValidator = OAuthAccessValidator(oauth.jwtTokenService, oauth.oauthClientRepository, serverLog)
 
@@ -320,6 +330,9 @@ class McpServer(
             bearerTokenEnabled = config.bearerTokenEnabled
             expectedToken = config.bearerToken
             oauthEnabled = config.oauthEnabled
+            bearerTokenEnabledProvider = { liveAuthConfig.bearerTokenEnabled }
+            expectedTokenProvider = { liveAuthConfig.bearerToken }
+            oauthEnabledProvider = { liveAuthConfig.oauthEnabled }
             baseUrlOf = { effectiveBaseUrl(it, config.publicUrlOverride) }
             validateOAuthToken = { token, resource -> accessValidator.validate(token, resource) }
             excludedPaths = setOf("/health", "/register", "/token", "/authorize", "/authorize/status")
@@ -346,8 +359,18 @@ class McpServer(
                 if (entry == null) {
                     call.respond(HttpStatusCode.NotFound)
                 } else {
+                    val contentType = contentTypeOrOctetStream(entry.mimeType)
+                    call.response.header(HttpHeaders.XContentTypeOptions, "nosniff")
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.response.header("Referrer-Policy", "no-referrer")
+                    call.response.header("Content-Security-Policy", "default-src 'none'; sandbox")
+                    val safeInline =
+                        contentType.withoutParameters() in SAFE_INLINE_SHARE_TYPES
+                    if (!safeInline) {
+                        call.response.header(HttpHeaders.ContentDisposition, "attachment")
+                    }
                     // A sharing app may supply a malformed MIME; fall back to octet-stream rather than 500.
-                    call.respondBytes(entry.bytes, contentTypeOrOctetStream(entry.mimeType), HttpStatusCode.OK)
+                    call.respondBytes(entry.bytes, contentType, HttpStatusCode.OK)
                 }
             }
 
@@ -378,6 +401,14 @@ class McpServer(
     companion object {
         private const val TAG = "MCP:McpServer"
         private const val DEFAULT_GRACE_PERIOD_MS = 1000L
+        private val SAFE_INLINE_SHARE_TYPES =
+            setOf(
+                ContentType.Image.PNG,
+                ContentType.Image.JPEG,
+                ContentType.Image.GIF,
+                ContentType.Image.WebP,
+                ContentType.Text.Plain,
+            )
         private const val DEFAULT_TIMEOUT_MS = 5000L
         private const val LOOPBACK = "127.0.0.1"
         private const val TUNNEL_PORT_MIN = 49152

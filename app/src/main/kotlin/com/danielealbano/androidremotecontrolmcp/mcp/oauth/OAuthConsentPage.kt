@@ -1,7 +1,9 @@
 package com.danielealbano.androidremotecontrolmcp.mcp.oauth
 
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 
 private const val MILLIS_PER_SECOND = 1000L
@@ -36,6 +38,15 @@ suspend fun ApplicationCall.respondConsentPage(
             loopbackWarning = approval.loopbackRedirect,
             otherDomainHost = approval.otherDomainHost,
         )
+    response.header(HttpHeaders.XContentTypeOptions, "nosniff")
+    response.header(HttpHeaders.CacheControl, "no-store")
+    response.header("Referrer-Policy", "no-referrer")
+    response.header("X-Frame-Options", "DENY")
+    response.header(
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; " +
+            "img-src data: https://icons.duckduckgo.com; connect-src 'self'; frame-ancestors 'none'",
+    )
     respondText(consentPageHtml(data), ContentType.Text.Html)
 }
 

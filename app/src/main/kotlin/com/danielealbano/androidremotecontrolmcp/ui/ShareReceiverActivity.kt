@@ -1,5 +1,6 @@
 package com.danielealbano.androidremotecontrolmcp.ui
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -90,14 +91,19 @@ class ShareReceiverActivity : ComponentActivity() {
     private suspend fun handleSendMultiple(intent: Intent) {
         val uris =
             IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java) ?: return
-        uris.forEach { uri -> readToInbox(uri)?.let { inbox.add(it) } }
+        uris.take(MAX_SHARED_URIS).forEach { uri -> readToInbox(uri)?.let { inbox.add(it) } }
     }
 
     /**
      * Reads [uri] fully into memory, enforcing [SharedContentInbox.MAX_FILE_BYTES] during the read.
-     * Returns the built [SharedItem], or null when the stream cannot be opened, exceeds the cap, or fails.
+     * Rejects non-`content://` schemes so external apps cannot trigger confused-deputy `file://` reads
+     * of app-private storage.
      */
     private fun readToInbox(uri: Uri): SharedItem? {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) {
+            Log.w(TAG, "Ignoring shared URI with disallowed scheme: ${uri.scheme}")
+            return null
+        }
         val mimeType = contentResolver.getType(uri) ?: intent.type ?: "application/octet-stream"
         val displayName = queryDisplayName(uri)
         val bytes = readUriCapped(uri) ?: return null
@@ -124,6 +130,12 @@ class ShareReceiverActivity : ComponentActivity() {
         } catch (e: IOException) {
             Log.w(TAG, "Failed to read shared stream", e)
             null
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Permission denied reading shared stream", e)
+            null
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Invalid shared stream URI", e)
+            null
         }
 
     private fun queryDisplayName(uri: Uri): String? =
@@ -140,5 +152,6 @@ class ShareReceiverActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "MCP:ShareReceiver"
+        private const val MAX_SHARED_URIS = 20
     }
 }
