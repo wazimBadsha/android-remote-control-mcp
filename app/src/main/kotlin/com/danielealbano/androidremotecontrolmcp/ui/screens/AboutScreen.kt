@@ -278,8 +278,8 @@ private fun SupportProjectCard() {
             SupportProjectButton(
                 labelRes = R.string.about_support_sponsor,
                 descriptionRes = R.string.about_support_sponsor_description,
-                icon = Icons.Default.Favorite,
-                url = AboutLinks.SPONSORS_URL,
+                icon = Icons.Default.Code,
+                url = AboutLinks.UPSTREAM_GITHUB_URL,
                 prominent = true,
             )
         }

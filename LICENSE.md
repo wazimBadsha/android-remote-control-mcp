@@ -1,6 +1,11 @@
 Android Remote Control MCP
 Copyright 2026-2027 Daniele Salvatore Albano
 
+Modified derivative: DroidPilot MCP
+Modifications Copyright 2026 Badhusha K (https://github.com/wazimBadsha)
+Date of modifications: 2026-12-29 (branch feat/droidpilot-platform)
+See NOTICE.md for the list of independent modifications and preserved upstream attribution.
+
 This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
 Foundation, either version 3 of the License, or (at your option) any later

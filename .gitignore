@@ -89,3 +89,6 @@ privacy-benchmark/.cache/
 # Python caches of the scripts and their tests (scripts/location-db, scripts/docs-screenshots)
 __pycache__/
 .pytest_cache/
+
+# Generated landing page & docs portal output (built via `node site/scripts/build-site.mjs`)
+site/dist/
