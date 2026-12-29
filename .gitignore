@@ -72,6 +72,8 @@ app/src/main/jniLibs/
 
 # MCP client configuration (contains tokens)
 .mcp.json
+*.local.json
+mcp-streamable-http.local.json
 
 # Claude Code local settings
 .claude/settings.json
