@@ -88,6 +88,10 @@ app/replay_*.log
 
 privacy-benchmark/.cache/
 
+# Local Commander <-> Worker handoff bridge (never commit)
+.commander-bridge/
+
+
 # Python caches of the scripts and their tests (scripts/location-db, scripts/docs-screenshots)
 __pycache__/
 .pytest_cache/
