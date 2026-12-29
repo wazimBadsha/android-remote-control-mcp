@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import ssl
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -30,6 +33,7 @@ from orchestrator.src.runner import (
     DeterministicRunner,
     StepSpec,
     build_mock_settings_transport,
+    main as runner_main,
     settings_smoke_steps,
 )
 from orchestrator.src.telemetry import (
@@ -444,7 +448,7 @@ class TelemetryRedactionAndSmokeTests(unittest.TestCase):
         with self.assertRaises(McpClientError):
             ArcMcpClient(url="https://<TUNNEL_URL>/mcp", bearer_token="real-token-1234")
         with self.assertRaises(McpClientError):
-            ArcMcpClient(url="https://example.arc-tunnel.io/mcp", bearer_token="<BEARER_TOKEN>")
+            ArcMcpClient(url="https://tunnel-test.arc-tunnel.invalid/mcp", bearer_token="<BEARER_TOKEN>")
 
     def test_six_step_smoke_dry_run_and_sse_mode(self) -> None:
         for sse in (False, True):
@@ -515,6 +519,74 @@ class TelemetryRedactionAndSmokeTests(unittest.TestCase):
             rows = read_jsonl(trace)
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["error_code"], "TOOL_NOT_ALLOWED")
+
+    def test_transport_error_surfaces_redacted_reason_and_error_detail(self) -> None:
+        secret = "tok-ssl-leak-guard-778899"
+        redactor = SecretRedactor(extra_secrets=(secret,))
+
+        def _ssl_error_transport(_url, _headers, _payload, _timeout):
+            ssl_err = ssl.SSLCertVerificationError(
+                1, f"unable to get local issuer certificate Bearer {secret}"
+            )
+            raise urllib.error.URLError(ssl_err)
+
+        client = ArcMcpClient(
+            url="https://tunnel-test.arc-tunnel.invalid/mcp",
+            bearer_token=secret,
+            transport=_ssl_error_transport,
+            redactor=redactor,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "ssl_err.jsonl"
+            runner = DeterministicRunner(
+                client=client,
+                telemetry=TelemetryWriter(trace, redactor),
+                ledger=AttemptLedger(Path(tmp) / "ledger.json"),
+            )
+            result = runner.run_smoke_settings()
+            self.assertEqual(result.status, "halted")
+            self.assertEqual(result.error_code, "MCP_TRANSPORT_ERROR")
+            self.assertIsNotNone(result.error_detail)
+            self.assertIn("URLError", result.error_detail)
+            self.assertIn("SSLCertVerificationError", result.error_detail)
+            self.assertIn("unable to get local issuer certificate", result.error_detail)
+            self.assertIn("[REDACTED]", result.error_detail)
+            self.assertNotIn(secret, result.error_detail)
+            self.assertNotIn(secret, trace.read_text(encoding="utf-8"))
+
+        # Verify --live CLI JSON output includes redacted error_detail on halt
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ,
+            {
+                "ARC_MCP_URL": "https://tunnel-test.arc-tunnel.invalid/mcp",
+                "ARC_MCP_BEARER_TOKEN": secret,
+            },
+            clear=False,
+        ), mock.patch(
+            "orchestrator.src.mcp_client._default_urllib_transport",
+            side_effect=urllib.error.URLError(socket.gaierror(11001, f"getaddrinfo failed {secret}")),
+        ), redirect_stdout(buf):
+            rc = runner_main(
+                [
+                    "--live",
+                    "--trace-path",
+                    str(Path(tmp) / "live.jsonl"),
+                    "--ledger-path",
+                    str(Path(tmp) / "live_ledger.json"),
+                ]
+            )
+        self.assertEqual(rc, 1)
+        cli_out = buf.getvalue()
+        self.assertNotIn(secret, cli_out)
+        parsed = json.loads(cli_out)
+        self.assertEqual(parsed["status"], "halted")
+        self.assertEqual(parsed["error_code"], "MCP_TRANSPORT_ERROR")
+        self.assertIn("gaierror", parsed["error_detail"])
+        self.assertIn("[REDACTED]", parsed["error_detail"])
 
 
 if __name__ == "__main__":

@@ -59,6 +59,7 @@ class RunResult:
     target_kind: str
     trace_path: str
     summary: dict[str, Any]
+    error_detail: str | None = None
 
 
 def build_mock_settings_transport(
@@ -376,6 +377,7 @@ class DeterministicRunner:
                 target_kind=self.client.target_kind,
                 trace_path=str(self.telemetry.path),
                 summary=summary,
+                error_detail=self.client.redactor.redact_text(str(exc)),
             )
 
     def run_smoke_settings(self) -> RunResult:
@@ -446,6 +448,8 @@ def main(argv: list[str] | None = None) -> int:
         "trace_path": result.trace_path,
         "summary": result.summary,
     }
+    if result.status == "halted":
+        output["error_detail"] = result.error_detail
     print(json.dumps(redactor.redact_obj(output), separators=(",", ":")))
     return 0 if result.status == "ok" else 1
 

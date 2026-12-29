@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -169,6 +170,35 @@ def _parse_mcp_body(content_type: str, body: str, redactor: SecretRedactor) -> d
     return parsed
 
 
+def _build_https_context() -> ssl.SSLContext:
+    """Build strict stdlib TLS 1.2+ context with HTTP/1.1 ALPN for urllib compatibility."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.set_alpn_protocols(["http/1.1"])
+    except NotImplementedError:
+        pass
+    return ctx
+
+
+def _format_transport_error(exc: BaseException, method: str, redactor: SecretRedactor) -> str:
+    """Format a safe, redacted transport error summary (redact before truncating)."""
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, BaseException):
+        reason_type = type(reason).__name__
+        reason_msg = getattr(reason, "verify_message", None) or str(reason)
+        if reason_msg:
+            detail = f"{type(exc).__name__}({reason_type}: {reason_msg})"
+        else:
+            detail = f"{type(exc).__name__}({reason_type})"
+    elif reason is not None and str(reason):
+        detail = f"{type(exc).__name__}({reason})"
+    else:
+        msg = str(exc)
+        detail = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    return redactor.redact_text(f"Transport failure calling '{method}': {detail}")[:400]
+
+
 def _default_urllib_transport(
     url: str,
     headers: dict[str, str],
@@ -177,7 +207,8 @@ def _default_urllib_transport(
 ) -> tuple[int, Mapping[str, str], str]:
     body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(url=url, data=body_bytes, headers=headers, method="POST")
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    https_handler = urllib.request.HTTPSHandler(context=_build_https_context())
+    opener = urllib.request.build_opener(_NoRedirectHandler(), https_handler)
     with opener.open(req, timeout=timeout_sec) as resp:
         status = int(resp.getcode())
         resp_headers = {k: v for k, v in resp.headers.items()}
@@ -266,13 +297,15 @@ class ArcMcpClient:
                 error_code=exc.error_code,
             ) from None
         except urllib.error.HTTPError as exc:
+            reason = getattr(exc, "reason", "")
+            msg = f"HTTP {exc.code} ({reason}) calling '{method}'" if reason else f"HTTP {exc.code} calling '{method}'"
             raise McpClientError(
-                self.redactor.redact_text(f"HTTP {exc.code} calling '{method}'"),
+                self.redactor.redact_text(msg)[:400],
                 error_code="MCP_HTTP_ERROR",
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise McpClientError(
-                self.redactor.redact_text(f"Transport failure calling '{method}': {type(exc).__name__}"),
+                _format_transport_error(exc, method, self.redactor),
                 error_code="MCP_TRANSPORT_ERROR",
             ) from None
         except Exception as exc:  # pragma: no cover - defensive redaction barrier
