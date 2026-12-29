@@ -207,6 +207,44 @@ class FailClosedScreenGuardTests(unittest.TestCase):
             self.assertEqual(result.status, "halted")
             self.assertEqual(result.error_code, "MISSING_NODE")
 
+        # Regression: v1.14.0 exact android_scroll_to_node error text maps cleanly to MISSING_NODE
+        def _v1140_scroll_miss(url, headers, payload, timeout):
+            if payload.get("method") == "tools/call" and payload.get("params", {}).get("name") == "android_scroll_to_node":
+                env = {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "isError": True,
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "Error executing tool android_scroll_to_node: No node in the current screen "
+                                    "matches the selector (by=text, exact_match=false); scroll its list with scroll_node and retry"
+                                ),
+                            }
+                        ],
+                    },
+                }
+                return 200, {"Content-Type": "application/json"}, json.dumps(env)
+            return base_transport(url, headers, payload, timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace2.jsonl"
+            ledger = AttemptLedger(Path(tmp) / "ledger2.json")
+            client = ArcMcpClient(
+                url="http://127.0.0.1:8080/mcp",
+                bearer_token="test-token-123456",
+                transport=_v1140_scroll_miss,
+            )
+            runner = DeterministicRunner(
+                client=client, telemetry=TelemetryWriter(trace, client.redactor), ledger=ledger
+            )
+            result = runner.run_smoke_settings()
+            self.assertEqual(result.status, "halted")
+            self.assertEqual(result.error_code, "MISSING_NODE")
+            self.assertEqual(result.error_detail, "android_scroll_to_node target node not found")
+
 
 class HitlAndIdempotencyTests(unittest.TestCase):
     def test_hitl_detection_hash_gate_and_max_attempts_one(self) -> None:

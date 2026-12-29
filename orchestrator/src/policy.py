@@ -73,7 +73,8 @@ _CAPTCHA_RE = re.compile(
 _SENSITIVE_ACTION_WORDS = frozenset({"apply", "submit", "send", "confirm"})
 _TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+|(?<=[a-z])(?=[A-Z])")
 _MISSING_NODE_TEXT_RE = re.compile(
-    r"(?i)\b(?:node\s+not\s+found|no\s+node\s+(?:found|matched)|no\s+matching\s+node|timed\s+out\s+waiting)\b"
+    r"(?i)\b(?:node\s+not\s+found|no\s+node\s+(?:found|matched|in\s+the\s+current\s+screen\s+matches)|"
+    r"no\s+matching\s+node|timed\s+out\s+waiting)\b"
 )
 _SCROLL_COUNT_RE = re.compile(r"(?i)\((\d+)\s+scroll\(s\)\)")
 

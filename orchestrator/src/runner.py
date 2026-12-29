@@ -80,13 +80,13 @@ def build_mock_settings_transport(
         "foc=focusable scr=scrollable edt=editable ena=enabled pwd=password\n"
         "node_001 TextView [on,ena] text=\"Settings\"\n"
         "node_002 LinearLayout [on,clk,ena] text=\"Network & internet\"\n"
-        "node_003 LinearLayout [off,clk,ena] text=\"About phone\""
+        "node_003 LinearLayout [off,clk,ena] text=\"Battery\""
     )
     default_bottom_screen = (
         "note:flags: on=onscreen off=offscreen clk=clickable lclk=longClickable "
         "foc=focusable scr=scrollable edt=editable ena=enabled pwd=password\n"
-        "node_010 TextView [on,ena] text=\"About phone\"\n"
-        "node_011 TextView [on,ena] text=\"Android version\""
+        "node_010 TextView [on,ena] text=\"Battery\"\n"
+        "node_011 TextView [on,ena] text=\"Apps\""
     )
     screen_calls = 0
 
@@ -196,9 +196,9 @@ def settings_smoke_steps() -> list[StepSpec]:
             },
         ),
         StepSpec(
-            step_id="step-5-scroll-about",
+            step_id="step-5-scroll-battery",
             tool="android_scroll_to_node",
-            arguments={"by": "text", "value": "About phone", "direction": "down"},
+            arguments={"by": "text", "value": "Battery", "direction": "down"},
         ),
         StepSpec(
             step_id="step-6-screen-bottom",
