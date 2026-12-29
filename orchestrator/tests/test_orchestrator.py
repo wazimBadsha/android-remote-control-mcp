@@ -605,7 +605,7 @@ class TelemetryRedactionAndSmokeTests(unittest.TestCase):
             },
             clear=False,
         ), mock.patch(
-            "orchestrator.src.mcp_client._default_urllib_transport",
+            "orchestrator.src.mcp_client._KeepAliveHttpTransport.request",
             side_effect=urllib.error.URLError(socket.gaierror(11001, f"getaddrinfo failed {secret}")),
         ), redirect_stdout(buf):
             rc = runner_main(
@@ -625,6 +625,108 @@ class TelemetryRedactionAndSmokeTests(unittest.TestCase):
         self.assertEqual(parsed["error_code"], "MCP_TRANSPORT_ERROR")
         self.assertIn("gaierror", parsed["error_detail"])
         self.assertIn("[REDACTED]", parsed["error_detail"])
+
+    def test_keep_alive_reuse_redirect_block_and_stale_eof_retry(self) -> None:
+        import http.client
+        import http.server
+        import threading
+
+        client_ports: list[int] = []
+        req_count = 0
+        force_redirect = False
+        drop_next_once = False
+        secret = "tok-keepalive-test-654321"
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt, *_args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                nonlocal req_count, drop_next_once
+                req_count += 1
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                payload = json.loads(raw.decode("utf-8"))
+                client_ports.append(self.client_address[1])
+
+                if force_redirect:
+                    body = b"redirect"
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.invalid/leak")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if drop_next_once:
+                    drop_next_once = False
+                    self.close_connection = True
+                    try:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    self.connection.close()
+                    return
+
+                method = payload.get("method")
+                if method == "initialize":
+                    result = {"protocolVersion": "2025-03-26", "serverInfo": {"version": "1.14.0"}}
+                elif method == "tools/list":
+                    result = {"tools": [{"name": n} for n in sorted(ALLOWED_BASE_TOOLS)]}
+                else:
+                    result = {"content": [{"type": "text", "text": "ok"}]}
+                out = json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": result}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with ArcMcpClient(
+                url=f"http://127.0.0.1:{port}/mcp",
+                bearer_token=secret,
+                timeout_sec=5.0,
+            ) as client:
+                client.initialize()
+                tools = client.list_tools()
+                self.assertEqual(len(tools), 7)
+                # Same TCP socket reused across initialize + tools/list
+                self.assertEqual(len(set(client_ports)), 1)
+                self.assertIsNotNone(client._keep_alive)
+                self.assertEqual(client._keep_alive.connection_opens, 1)
+                self.assertEqual(client._keep_alive.reused_requests, 1)
+
+                # Non-side-effect call retries ONCE on stale EOF and succeeds
+                drop_next_once = True
+                res = client.call_tool("android_get_screen_state", {"include_screenshot": False})
+                self.assertEqual(res.text, "ok")
+                self.assertEqual(client._keep_alive.connection_opens, 2)
+
+                # Side-effect call does NOT retry on stale EOF (fail-closed)
+                drop_next_once = True
+                with self.assertRaises(McpClientError) as ctx_eof:
+                    client.call_tool("android_click_node", {"node_id": "n1"})
+                self.assertEqual(ctx_eof.exception.error_code, "MCP_TRANSPORT_ERROR")
+                self.assertNotIn(secret, str(ctx_eof.exception))
+                self.assertEqual(client._keep_alive.connection_opens, 2)
+
+                # 3xx redirect blocked immediately without following
+                force_redirect = True
+                with self.assertRaises(McpClientError) as ctx_redir:
+                    client.initialize()
+                self.assertEqual(ctx_redir.exception.error_code, "MCP_REDIRECT_BLOCKED")
+                self.assertNotIn(secret, str(ctx_redir.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":

@@ -429,15 +429,18 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         redactor = client.redactor
 
-    writer = TelemetryWriter(trace_path, redactor=redactor)
-    ledger = AttemptLedger(ledger_path)
-    runner = DeterministicRunner(
-        client=client,
-        telemetry=writer,
-        ledger=ledger,
-        strict_tool_check=not args.allow_shell_discovery,
-    )
-    result = runner.run_smoke_settings()
+    try:
+        writer = TelemetryWriter(trace_path, redactor=redactor)
+        ledger = AttemptLedger(ledger_path)
+        runner = DeterministicRunner(
+            client=client,
+            telemetry=writer,
+            ledger=ledger,
+            strict_tool_check=not args.allow_shell_discovery,
+        )
+        result = runner.run_smoke_settings()
+    finally:
+        client.close()
     output = {
         "run_id": result.run_id,
         "status": result.status,

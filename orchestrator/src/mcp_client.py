@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import ssl
 import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -44,14 +44,145 @@ class ToolCallResult:
     raw_result: dict[str, Any]
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Prevent Authorization Bearer token leakage across HTTP redirects."""
+_NON_SIDE_EFFECT_METHODS = frozenset({"initialize", "tools/list"})
+_NON_SIDE_EFFECT_TOOLS = frozenset({"android_get_screen_state", "android_wait_for_node"})
+_STALE_CONN_EXCEPTIONS = (
+    http.client.RemoteDisconnected,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    ssl.SSLEOFError,
+)
 
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        raise McpClientError(
-            f"Refusing HTTP {code} redirect to prevent credential leakage",
-            error_code="MCP_REDIRECT_BLOCKED",
-        )
+
+def _is_non_side_effect_rpc(method: str, params: dict[str, Any] | None) -> bool:
+    """Return True only for read-only MCP calls safe to retry once on stale keep-alive EOF."""
+    if method in _NON_SIDE_EFFECT_METHODS:
+        return True
+    if method == "tools/call" and isinstance(params, dict):
+        name = str(params.get("name", ""))
+        if name in _NON_SIDE_EFFECT_TOOLS or any(
+            name.endswith(f"_{base}") for base in _NON_SIDE_EFFECT_TOOLS
+        ):
+            return True
+    return False
+
+
+def _build_https_context() -> ssl.SSLContext:
+    """Build strict stdlib TLS 1.2+ context with HTTP/1.1 ALPN."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.set_alpn_protocols(["http/1.1"])
+    except NotImplementedError:
+        pass
+    return ctx
+
+
+class _KeepAliveHttpTransport:
+    """Persistent HTTP/1.1 keep-alive transport with strict TLS 1.2+ ALPN and 3xx block."""
+
+    def __init__(self, url: str, timeout_sec: float = DEFAULT_TIMEOUT_SEC) -> None:
+        parsed = urllib.parse.urlparse(url)
+        self._scheme = parsed.scheme
+        self._host = parsed.hostname or ""
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        path = parsed.path or "/mcp"
+        self._target = f"{path}?{parsed.query}" if parsed.query else path
+        self._timeout_sec = float(timeout_sec)
+        self._ssl_context = _build_https_context() if self._scheme == "https" else None
+        self._conn: http.client.HTTPConnection | None = None
+        self.connection_opens = 0
+        self.reused_requests = 0
+
+    def _get_conn(self) -> tuple[http.client.HTTPConnection, bool]:
+        if self._conn is not None:
+            return self._conn, True
+        if self._scheme == "https":
+            self._conn = http.client.HTTPSConnection(
+                self._host,
+                self._port,
+                timeout=self._timeout_sec,
+                context=self._ssl_context,
+            )
+        else:
+            self._conn = http.client.HTTPConnection(
+                self._host,
+                self._port,
+                timeout=self._timeout_sec,
+            )
+        self.connection_opens += 1
+        return self._conn, False
+
+    def close(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def __call__(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout_sec: float,
+    ) -> tuple[int, Mapping[str, str], str]:
+        return self.request(url, headers, payload, timeout_sec, allow_retry=False)
+
+    def request(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout_sec: float,
+        *,
+        allow_retry: bool,
+    ) -> tuple[int, Mapping[str, str], str]:
+        body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        req_headers = dict(headers)
+        req_headers.setdefault("Connection", "keep-alive")
+        req_headers["Content-Length"] = str(len(body_bytes))
+
+        max_attempts = 2 if allow_retry else 1
+        for attempt in range(max_attempts):
+            conn, reused = self._get_conn()
+            if reused:
+                self.reused_requests += 1
+            conn.timeout = float(timeout_sec)
+            try:
+                conn.request("POST", self._target, body=body_bytes, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                resp_headers = {k: v for k, v in resp.getheaders()}
+                resp_body = resp.read().decode("utf-8", errors="replace")
+                will_close = bool(resp.will_close)
+            except _STALE_CONN_EXCEPTIONS:
+                self.close()
+                if reused and allow_retry and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                self.close()
+                raise
+
+            if 300 <= status < 400:
+                self.close()
+                raise McpClientError(
+                    f"Refusing HTTP {status} redirect to prevent credential leakage",
+                    error_code="MCP_REDIRECT_BLOCKED",
+                )
+
+            conn_hdr = _lookup_header(resp_headers, "Connection").lower()
+            if will_close or "close" in conn_hdr:
+                self.close()
+            return status, resp_headers, resp_body
+
+        raise McpClientError("Exhausted stale keep-alive retry", error_code="MCP_TRANSPORT_ERROR")
 
 
 def classify_target_kind(url: str, is_mock: bool = False) -> str:
@@ -170,17 +301,6 @@ def _parse_mcp_body(content_type: str, body: str, redactor: SecretRedactor) -> d
     return parsed
 
 
-def _build_https_context() -> ssl.SSLContext:
-    """Build strict stdlib TLS 1.2+ context with HTTP/1.1 ALPN for urllib compatibility."""
-    ctx = ssl.create_default_context()
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    try:
-        ctx.set_alpn_protocols(["http/1.1"])
-    except NotImplementedError:
-        pass
-    return ctx
-
-
 def _format_transport_error(exc: BaseException, method: str, redactor: SecretRedactor) -> str:
     """Format a safe, redacted transport error summary (redact before truncating)."""
     reason = getattr(exc, "reason", None)
@@ -194,26 +314,9 @@ def _format_transport_error(exc: BaseException, method: str, redactor: SecretRed
     elif reason is not None and str(reason):
         detail = f"{type(exc).__name__}({reason})"
     else:
-        msg = str(exc)
+        msg = getattr(exc, "verify_message", None) or str(exc)
         detail = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
     return redactor.redact_text(f"Transport failure calling '{method}': {detail}")[:400]
-
-
-def _default_urllib_transport(
-    url: str,
-    headers: dict[str, str],
-    payload: dict[str, Any],
-    timeout_sec: float,
-) -> tuple[int, Mapping[str, str], str]:
-    body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    req = urllib.request.Request(url=url, data=body_bytes, headers=headers, method="POST")
-    https_handler = urllib.request.HTTPSHandler(context=_build_https_context())
-    opener = urllib.request.build_opener(_NoRedirectHandler(), https_handler)
-    with opener.open(req, timeout=timeout_sec) as resp:
-        status = int(resp.getcode())
-        resp_headers = {k: v for k, v in resp.headers.items()}
-        resp_body = resp.read().decode("utf-8", errors="replace")
-        return status, resp_headers, resp_body
 
 
 def _lookup_header(headers: Mapping[str, str], name: str) -> str:
@@ -238,7 +341,12 @@ class ArcMcpClient:
     ) -> None:
         self.url = validate_endpoint_url(url)
         self._bearer_token = validate_bearer_token(bearer_token)
-        self._transport: TransportFn = transport or _default_urllib_transport
+        self._keep_alive: _KeepAliveHttpTransport | None = (
+            _KeepAliveHttpTransport(self.url, timeout_sec=timeout_sec)
+            if transport is None
+            else None
+        )
+        self._transport: TransportFn = transport if transport is not None else self._keep_alive
         self._is_mock = transport is not None
         self.target_kind = classify_target_kind(self.url, is_mock=self._is_mock)
         self.timeout_sec = float(timeout_sec)
@@ -246,6 +354,16 @@ class ArcMcpClient:
         self._next_id = 1
         self._session_id: str | None = None
         self.server_version: str = "unknown"
+
+    def close(self) -> None:
+        if self._keep_alive is not None:
+            self._keep_alive.close()
+
+    def __enter__(self) -> "ArcMcpClient":
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()
 
     @classmethod
     def from_env(
@@ -285,12 +403,21 @@ class ArcMcpClient:
             payload["params"] = params
 
         try:
-            status, resp_headers, resp_body = self._transport(
-                self.url,
-                self._build_headers(),
-                payload,
-                self.timeout_sec,
-            )
+            if self._keep_alive is not None:
+                status, resp_headers, resp_body = self._keep_alive.request(
+                    self.url,
+                    self._build_headers(),
+                    payload,
+                    self.timeout_sec,
+                    allow_retry=_is_non_side_effect_rpc(method, params),
+                )
+            else:
+                status, resp_headers, resp_body = self._transport(
+                    self.url,
+                    self._build_headers(),
+                    payload,
+                    self.timeout_sec,
+                )
         except McpClientError as exc:
             raise McpClientError(
                 self.redactor.redact_text(str(exc)),
@@ -303,7 +430,7 @@ class ArcMcpClient:
                 self.redactor.redact_text(msg)[:400],
                 error_code="MCP_HTTP_ERROR",
             ) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise McpClientError(
                 _format_transport_error(exc, method, self.redactor),
                 error_code="MCP_TRANSPORT_ERROR",
