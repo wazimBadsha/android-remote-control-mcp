@@ -6,8 +6,14 @@ Verified read-only audit against base commit `d90a13e8` (`origin/main` PR #309).
 
 | Branch | Remote | HEAD | Changed Files vs `d90a13e8` | Primary Contents |
 | --- | --- | --- | ---: | --- |
-| `feat/droidpilot-platform` | `public` (`wazimBadsha/droidpilot-mcp.git`) | `e1442f7a` | 48 | DroidPilot branding, Kotlin security hardening (`IdempotencyStore.kt`, `ShellCommandAuthorizer.kt`), `docs/platform/*`, `.github/workflows/ci.yml`, `site/` source (`build-site.mjs`), **Node `.mjs` orchestrator** (`orchestrator/*.mjs`) |
-| `feat/arc-orchestrator-v1` | local only | `2970d835` | 28 | Zero-dep **Python 3.12 stdlib** orchestrator (`orchestrator/src/*.py`, `workflows/*.json`, `tests/*.py`, `deploy/*`, `docs/*`), `.gitignore` secret/bridge hygiene |
+| `feat/droidpilot-platform` | `public` (old URL `404`; confirmed fork target: `wazimBadsha/android-remote-control-mcp.git`) | `e1442f7a` | 48 | DroidPilot branding, Kotlin security hardening (`IdempotencyStore.kt`, `ShellCommandAuthorizer.kt`), `docs/platform/*`, `.github/workflows/ci.yml`, `site/` source (`build-site.mjs`), **Node `.mjs` orchestrator** (`orchestrator/*.mjs`) |
+| `feat/arc-orchestrator-v1` | local only | `dfef15d7` | 28 | Zero-dep **Python 3.12 stdlib** orchestrator (`orchestrator/src/*.py`, `workflows/*.json`, `tests/*.py`, `deploy/*`, `docs/*`), `.gitignore` secret/bridge hygiene |
+
+Verified read-only `git merge-tree` dry-runs (zero conflicts):
+- `feat/droidpilot-platform` + `feat/arc-orchestrator-v1` → `20e30424` (only `.gitignore` overlaps, auto-merges).
+- `origin/main` (`354422f3`) + `feat/droidpilot-platform` (`e1442f7a`) → `bb04f1a1` (5 files auto-merge).
+- `origin/main` (`354422f3`) vs `feat/arc-orchestrator-v1` (`dfef15d7`) → **0 overlapping files**.
+- Untracked local `site/dist/*` has zero path collision with `feat/droidpilot-platform`'s `site/{scripts,src,test}`.
 
 ## Exact File Overlap
 
@@ -27,4 +33,4 @@ Verified read-only audit against base commit `d90a13e8` (`origin/main` PR #309).
 
 - Rotate phone Bearer token if `mcp-streamable-http.local.json` was ever shared/synced.
 - Disable the 5 `android_shell_*` toggles on Pixel 7a MCP Tools so `strict_tool_check=True` passes cleanly.
-- Run `python -m unittest discover -s orchestrator/tests -v` (40/40 OK) and confirm zero secrets in `git diff`.
+- Run `python -m unittest discover -s orchestrator/tests -v` (`43/43` OK) and confirm zero secrets in `git diff`.
