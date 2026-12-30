@@ -1,0 +1,22 @@
+{
+  "name": "@droidpilot/orchestrator",
+  "version": "1.14.0-droidpilot.1",
+  "description": "Intelligent, least-privilege Phone Workflow Orchestrator for DroidPilot MCP",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "author": "Badhusha K <connectmemba@gmail.com>",
+  "homepage": "https://badhusha-dev.vercel.app/",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "droidpilot": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "plan": "node src/cli.mjs plan",
+    "workflows": "node src/cli.mjs workflows",
+    "health": "node src/cli.mjs mcp-health",
+    "mcp": "node src/cli.mjs mcp-stdio"
+  }
+}

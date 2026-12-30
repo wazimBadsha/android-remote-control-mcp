@@ -1,0 +1,49 @@
+x-logging: &caplog
+  driver: json-file
+  options: { max-size: "50m", max-file: "1" }
+
+# OCI Always Free single-host E2E topology (no MinIO — uses OCI Object Storage S3-compatible API).
+# Matches upstream wazimBadsha/android-remote-control-mcp-tunneld env/mount contract.
+# Multi-arch image supports linux/amd64 and linux/arm64 (Ampere A1.Flex).
+# Copy .env.oci.example -> .env and tunneld.env.example -> tunneld.env before `up -d`.
+services:
+  tunneld:
+    image: ghcr.io/danielealbano/android-remote-control-mcp-tunneld:${TUNNELD_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    stop_grace_period: 150s
+    depends_on:
+      valkey: { condition: service_started }
+    # Operator uid (run: id -u) so distroless nonroot can read ./ca + ./attest and write ./logs + ./acme.
+    user: "${DEPLOY_UID:?set to your uid — run: id -u}"
+    # Least privilege: ONLY tunneld.env is loaded into tunneld process — never .env.
+    env_file:
+      - { path: tunneld.env, required: false }
+    environment:
+      TUNNELD_REDIS_URL: redis://valkey:6379
+      TUNNELD_TUNNEL_DOMAIN: ${TUNNEL_DOMAIN:?TUNNEL_DOMAIN required (e.g. d.example.test)}
+      TUNNELD_ENROLL_HOST: ${ENROLL_HOST:?ENROLL_HOST required (e.g. enroll.example.test)}
+      TUNNELD_CONTROL_HOST: ${CONTROL_HOST:?CONTROL_HOST required (e.g. connect.example.test)}
+      TUNNELD_PUBLIC_IP: ${PUBLIC_IP:?PUBLIC_IP required (OCI public IPv4)}
+      TUNNELD_MESH_ADVERTISE: tunneld:9443
+      TUNNELD_S3_ENDPOINT: ${S3_ENDPOINT:?S3_ENDPOINT required (OCI compat S3 URL)}
+      TUNNELD_S3_BUCKET: ${S3_BUCKET:?S3_BUCKET required}
+      TUNNELD_S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY required}
+      TUNNELD_S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY required}
+    volumes:
+      - ./ca:/ca:ro
+      - ./attest:/attest:ro
+      - ./banfiles:/banfiles-manual:ro
+      - ./acme:/acme
+      - ./logs:/logs
+      - ./conn-logs:/conn-logs
+    # Never publish mesh (:9443), metrics (:9090), or Valkey (:6379).
+    ports:
+      - "443:443"
+      - "80:80"
+    logging: *caplog
+
+  valkey:
+    image: valkey/valkey:9.2-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    logging: *caplog

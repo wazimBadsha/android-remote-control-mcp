@@ -1,0 +1,59 @@
+{
+  "productName": "DroidPilot MCP",
+  "shortName": "DroidPilot",
+  "tagline": "Intelligent, least-privilege Android AI control platform powered by MCP.",
+  "description": "Connect ChatGPT, Claude, Gemini, Kimi, or your own cloud and local AI agents to your Android device through a secure, verifiable, workflow-orchestrated Model Context Protocol (MCP) server.",
+  "version": "1.14.0-droidpilot.1",
+  "license": "GPL-3.0-or-later WITH Classpath/GMS-Section-7-Exception",
+  "owner": {
+    "name": "Badhusha K",
+    "email": "connectmemba@gmail.com",
+    "github": "https://github.com/wazimBadsha",
+    "repo": "https://github.com/wazimBadsha/droidpilot-mcp",
+    "linkedin": "https://www.linkedin.com/in/badhushak",
+    "portfolio": "https://badhusha-dev.vercel.app/",
+    "x": "https://x.com/badhusha0071"
+  },
+  "upstream": {
+    "name": "Android Remote Control MCP (ARC MCP)",
+    "author": "Daniele Salvatore Albano",
+    "repo": "https://github.com/danielealbano/android-remote-control-mcp",
+    "tunnelServerRepo": "https://github.com/danielealbano/android-remote-control-mcp-tunneld",
+    "tunnelStatusUrl": "https://status.arc-tunnel.io/",
+    "license": "GPL-3.0-or-later",
+    "notice": "DroidPilot MCP is a modified derivative work built on Android Remote Control MCP, copyright 2026-2027 Daniele Salvatore Albano. Custom builds cannot use the upstream signed-only free E2E tunnel; use Cloudflare Tunnel, ngrok, or local/LAN access."
+  },
+  "thirdParty": {
+    "dbipUrl": "https://db-ip.com",
+    "privacyModelUrl": "https://huggingface.co/ai4privacy/llama-ai4privacy-multilingual-categorical-anonymiser-openpii"
+  },
+  "defaults": {
+    "mcpProtocolVersion": "2025-03-26",
+    "bindingAddress": "127.0.0.1",
+    "port": 8080,
+    "readOnlyFirst": true,
+    "blockLocalNetworkDownloads": true
+  },
+  "nameCandidates": [
+    {
+      "name": "DroidPilot MCP",
+      "recommended": true,
+      "rationale": "Clear, memorable, developer-grade name emphasizing guided, human-in-the-loop Android orchestration over MCP."
+    },
+    {
+      "name": "AegisDroid MCP",
+      "recommended": false,
+      "rationale": "Strong security emphasis, slightly heavier pronunciation."
+    },
+    {
+      "name": "RelayDroid",
+      "recommended": false,
+      "rationale": "Highlights remote tunneling, understates workflow orchestration."
+    },
+    {
+      "name": "PocketPilot MCP",
+      "recommended": false,
+      "rationale": "Approachable everyday branding, less explicitly Android-focused."
+    }
+  ]
+}

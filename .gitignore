@@ -29,6 +29,7 @@ keystore.properties
 .env
 .env.*
 !.env.example
+!.env.*.example
 .secrets
 
 # OS files
@@ -72,6 +73,8 @@ app/src/main/jniLibs/
 
 # MCP client configuration (contains tokens)
 .mcp.json
+*.local.json
+mcp-streamable-http.local.json
 
 # Claude Code local settings
 .claude/settings.json
@@ -86,6 +89,13 @@ app/replay_*.log
 
 privacy-benchmark/.cache/
 
+# Local Commander <-> Worker handoff bridge (never commit)
+.commander-bridge/
+
+
 # Python caches of the scripts and their tests (scripts/location-db, scripts/docs-screenshots)
 __pycache__/
 .pytest_cache/
+
+# Generated landing page & docs portal output (built via `node site/scripts/build-site.mjs`)
+site/dist/

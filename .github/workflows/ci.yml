@@ -433,3 +433,25 @@ jobs:
           name: app-${{ matrix.flavor }}-release
           path: app/build/outputs/apk/${{ matrix.flavor }}/release/app-${{ matrix.flavor }}-release-unsigned.apk
           retention-days: 30
+
+  platform-checks:
+    name: Orchestrator, Site & Brand Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Build landing page and docs portal
+        run: node site/scripts/build-site.mjs
+
+      - name: Run site and brand consistency tests
+        run: node --test site/test/site.test.mjs
+
+      - name: Run Phone Workflow Orchestrator tests
+        run: node --test orchestrator/test/*.test.mjs

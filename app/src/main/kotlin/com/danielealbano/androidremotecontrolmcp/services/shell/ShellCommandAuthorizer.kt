@@ -25,6 +25,8 @@ data class ShellAuthorizationRequest(
     val command: String,
     val justification: String,
     val elevated: Boolean,
+    val envs: Map<String, String> = emptyMap(),
+    val workdir: String? = null,
 )
 
 interface ShellCommandAuthorizer {
@@ -69,9 +71,12 @@ class ShellCommandAuthorizerImpl
                     uiText(R.string.log_shell_refusal_disabled),
                 )
             }
-            val allowlisted = CommandPatterns.firstAllowlistMatch(config.allowlist, request.command) != null
+            val hasEnvOrWorkdirOverride = request.envs.isNotEmpty() || !request.workdir.isNullOrEmpty()
+            val allowlisted =
+                !hasEnvOrWorkdirOverride &&
+                    CommandPatterns.firstAllowlistMatch(config.allowlist, request.command) != null
             return when {
-                config.autoAllowElevation -> ElevationGrant.AUTO_ALLOWED
+                config.autoAllowElevation && !hasEnvOrWorkdirOverride -> ElevationGrant.AUTO_ALLOWED
                 allowlisted -> ElevationGrant.ALLOWLISTED
                 else -> askUser(request, config, budgetMs)
             }

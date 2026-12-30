@@ -297,10 +297,11 @@ class WaitForNodeTool
                     put("found", false)
                     put("elapsedMs", timeout)
                     put("attempts", attemptCount)
+                    val displayValue = if (value == rawValue) rawValue else "<redacted-placeholder>"
                     put(
                         "message",
                         "Operation timed out after ${timeout}ms waiting for node " +
-                            "(by=$byStr, value='$value'). Retry if the operation is long-running.",
+                            "(by=$byStr, value='$displayValue'). Retry if the operation is long-running.",
                     )
                 }
             return McpToolUtils.untrustedTextResult(Json.encodeToString(timeoutJson))

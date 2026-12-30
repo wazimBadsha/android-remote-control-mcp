@@ -67,10 +67,13 @@ class IntentDispatcherImpl
             }
 
             if (request.component != null) {
-                intent.component = parseComponent(request.component).getOrThrow()
+                val component = parseComponent(request.component).getOrThrow()
+                requireExternalPackage(component.packageName)
+                intent.component = component
             }
 
             if (request.packageName != null) {
+                requireExternalPackage(request.packageName)
                 intent.setPackage(request.packageName)
             }
 
@@ -112,6 +115,7 @@ class IntentDispatcherImpl
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
                 if (packageName != null) {
+                    requireExternalPackage(packageName)
                     intent.setPackage(packageName)
                 }
 
@@ -248,9 +252,20 @@ class IntentDispatcherImpl
             }
         }
 
+        private fun requireExternalPackage(targetPackage: String) {
+            if (targetPackage == context.packageName) {
+                throw SecurityException(
+                    "Refusing to dispatch intent targeting this application's own package ($targetPackage)",
+                )
+            }
+        }
+
         private fun resolveFlags(flagNames: List<String>): Result<Int> {
             var combined = 0
             for (name in flagNames) {
+                if (name in BLOCKED_FLAGS) {
+                    return Result.failure(SecurityException("Intent flag is not allowed: '$name'"))
+                }
                 val flagValue =
                     flagMap[name]
                         ?: return Result.failure(IllegalArgumentException("Unknown flag: '$name'"))
@@ -288,6 +303,13 @@ class IntentDispatcherImpl
             private const val TYPE_SERVICE = "service"
             private const val FLAG_ACTIVITY_NEW_TASK = "FLAG_ACTIVITY_NEW_TASK"
             private val VALID_TYPES = setOf(TYPE_ACTIVITY, TYPE_BROADCAST, TYPE_SERVICE)
+            private val BLOCKED_FLAGS =
+                setOf(
+                    "FLAG_GRANT_READ_URI_PERMISSION",
+                    "FLAG_GRANT_WRITE_URI_PERMISSION",
+                    "FLAG_GRANT_PERSISTABLE_URI_PERMISSION",
+                    "FLAG_GRANT_PREFIX_URI_PERMISSION",
+                )
 
             private val flagMap: Map<String, Int> by lazy {
                 Intent::class.java.fields

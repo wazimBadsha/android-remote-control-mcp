@@ -51,6 +51,9 @@ class McpAuthConfig {
     var bearerTokenEnabled: Boolean = true
     var expectedToken: String = ""
     var oauthEnabled: Boolean = false
+    var bearerTokenEnabledProvider: (() -> Boolean)? = null
+    var expectedTokenProvider: (() -> String)? = null
+    var oauthEnabledProvider: (() -> Boolean)? = null
     var validateOAuthToken: (suspend (token: String, canonicalResource: String) -> Boolean)? = null
     var baseUrlOf: (ApplicationCall) -> String = { deriveBaseUrl(it) }
     var excludedPaths: Set<String> = emptySet()
@@ -80,9 +83,12 @@ val McpAuthPlugin =
         name = "McpAuth",
         createConfiguration = ::McpAuthConfig,
     ) {
-        val bearerTokenEnabled = pluginConfig.bearerTokenEnabled
-        val expectedToken = pluginConfig.expectedToken
-        val oauthEnabled = pluginConfig.oauthEnabled
+        val bearerTokenEnabledStatic = pluginConfig.bearerTokenEnabled
+        val expectedTokenStatic = pluginConfig.expectedToken
+        val oauthEnabledStatic = pluginConfig.oauthEnabled
+        val bearerTokenEnabledProvider = pluginConfig.bearerTokenEnabledProvider ?: { bearerTokenEnabledStatic }
+        val expectedTokenProvider = pluginConfig.expectedTokenProvider ?: { expectedTokenStatic }
+        val oauthEnabledProvider = pluginConfig.oauthEnabledProvider ?: { oauthEnabledStatic }
         val validateOAuthToken = pluginConfig.validateOAuthToken
         val baseUrlOf = pluginConfig.baseUrlOf
         val excludedPaths = pluginConfig.excludedPaths
@@ -96,6 +102,9 @@ val McpAuthPlugin =
         application.insertPhaseBefore(ApplicationCallPipeline.Call, authPhase)
 
         application.intercept(authPhase) {
+            val bearerTokenEnabled = bearerTokenEnabledProvider()
+            val expectedToken = expectedTokenProvider()
+            val oauthEnabled = oauthEnabledProvider()
             // Open server: neither method enabled.
             if (!bearerTokenEnabled && !oauthEnabled) {
                 return@intercept
@@ -109,10 +118,11 @@ val McpAuthPlugin =
                 return@intercept
             }
             val requestPath = call.request.path()
-            if (excludedPaths.any { requestPath == it }) {
+            val hasTraversal = hasSuspiciousPathSegment(requestPath)
+            if (!hasTraversal && excludedPaths.any { requestPath == it }) {
                 return@intercept
             }
-            if (excludedPathPrefixes.any { requestPath.startsWith(it) }) {
+            if (!hasTraversal && excludedPathPrefixes.any { requestPath.startsWith(it) }) {
                 return@intercept
             }
 
@@ -142,9 +152,10 @@ val McpAuthPlugin =
             Log.w(TAG, "Authentication failed from ${clientIp ?: "unknown"}")
             onAuthFailure?.invoke(clientIp)
             if (oauthEnabled) {
+                val safeBaseUrl = sanitizeHeaderParam(baseUrlOf(call))
                 call.response.header(
                     "WWW-Authenticate",
-                    "Bearer resource_metadata=\"${baseUrlOf(call)}/.well-known/oauth-protected-resource/mcp\"",
+                    "Bearer resource_metadata=\"$safeBaseUrl/.well-known/oauth-protected-resource/mcp\"",
                 )
             }
             call.respondText(
@@ -171,6 +182,19 @@ internal fun constantTimeEquals(
     val providedHash = digest.digest(provided.toByteArray(Charsets.UTF_8))
     return MessageDigest.isEqual(expectedHash, providedHash)
 }
+
+private fun hasSuspiciousPathSegment(path: String): Boolean {
+    val lower = path.lowercase()
+    return lower.contains("..") ||
+        lower.contains("\\") ||
+        lower.contains("//") ||
+        lower.contains("%2e") ||
+        lower.contains("%2f") ||
+        lower.contains("%5c")
+}
+
+private fun sanitizeHeaderParam(value: String): String =
+    value.filterNot { it == '"' || it == '\r' || it == '\n' || it == '\\' }
 
 private const val TAG = "MCP:McpAuth"
 private const val BEARER_PREFIX = "Bearer "

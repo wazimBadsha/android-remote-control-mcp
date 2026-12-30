@@ -36,10 +36,24 @@ data class ToolPermissionsConfig(
 
     companion object {
         /**
-         * The tools that start in [disabledTools], so they are off until the user turns them on in Settings,
-         * MCP Tools.
+         * Tools that start in [disabledTools] (least-privilege defaults). They remain off until explicitly
+         * enabled in Settings → MCP Tools. High-blast-radius tools (shell execution, raw intents/URIs,
+         * unauthenticated web sharing, file deletion, and screen wake) require opt-in.
          */
-        val OFF_BY_DEFAULT_TOOLS: Set<String> = setOf("wake_screen")
+        val OFF_BY_DEFAULT_TOOLS: Set<String> =
+            setOf(
+                "wake_screen",
+                "shell_exec",
+                "shell_start",
+                "shell_output",
+                "shell_kill",
+                "shell_list",
+                "send_intent",
+                "open_uri",
+                "share_file_via_web",
+                "get_shared_content",
+                "delete_file",
+            )
 
         fun fromJson(json: String): ToolPermissionsConfig? =
             try {

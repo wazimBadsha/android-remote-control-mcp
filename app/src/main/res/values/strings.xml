@@ -1,6 +1,6 @@
 <resources>
     <!-- App name, shown by Android in the launcher and in the share menu: not translated -->
-    <string name="app_name" translatable="false">Android Remote Control MCP</string>
+    <string name="app_name" translatable="false">DroidPilot MCP</string>
     <string name="share_target_label" translatable="false">Android Remote Control MCP</string>
 
     <!-- Android Settings, Accessibility: the description of this app's accessibility service -->
@@ -328,8 +328,8 @@
     <string name="about_version" translatable="false">v%1$s</string>
     <!-- Header of the section with the author's name and links -->
     <string name="about_author_section">Author</string>
-    <string name="about_author_name" translatable="false">Daniele Salvatore Albano</string>
-    <string name="about_author_website" translatable="false">danielealbano.me</string>
+    <string name="about_author_name" translatable="false">Badhusha K</string>
+    <string name="about_author_website" translatable="false">badhusha-dev.vercel.app</string>
     <string name="about_author_x" translatable="false">X</string>
     <!-- Spoken for the link to the author's profile on X, the social network formerly called Twitter: keep X as is -->
     <string name="about_author_x_description">Profile on X</string>
@@ -337,15 +337,15 @@
     <!-- About tab: spoken by screen readers for the link to the author's profile on LinkedIn; keep LinkedIn as is -->
     <string name="about_author_linkedin_description">Profile on LinkedIn</string>
     <!-- Android Remote Control MCP is the app's name: keep it as is -->
-    <string name="about_support_body">Android Remote Control MCP and its end-to-end encrypted tunnel are free, and I pay for the tunnel servers myself, so a star or a sponsorship helps keep both going.</string>
+    <string name="about_support_body">DroidPilot MCP is maintained by Badhusha K as an independently modified derivative of Android Remote Control MCP (by Daniele Salvatore Albano). Custom builds use Cloudflare Tunnel, ngrok, or local/LAN access; upstream signed builds support the free E2E tunnel.</string>
     <!-- Button: gives the project a star on GitHub (to star is GitHub's verb for it) -->
-    <string name="about_support_star">Star the project</string>
-    <!-- About tab: button that opens the page to sponsor the project on GitHub -->
-    <string name="about_support_sponsor">Support the project</string>
+    <string name="about_support_star">Star DroidPilot MCP</string>
+    <!-- About tab: button that opens the upstream project on GitHub -->
+    <string name="about_support_sponsor">View Upstream Project</string>
     <!-- Spoken for the buttons above, naming where each one goes -->
-    <string name="about_support_star_description">Star the project on GitHub</string>
-    <!-- About tab: spoken by screen readers for the Support the project button, naming where it goes -->
-    <string name="about_support_sponsor_description">Support the project with a GitHub sponsorship</string>
+    <string name="about_support_star_description">Star DroidPilot MCP on GitHub</string>
+    <!-- About tab: spoken by screen readers for the upstream link button, naming where it goes -->
+    <string name="about_support_sponsor_description">View upstream Android Remote Control MCP on GitHub</string>
     <!-- Header of the section with links to the project -->
     <string name="about_links_section">Links</string>
     <!-- About tab: link that opens the project's source code on GitHub -->
@@ -369,7 +369,7 @@
     <!-- Legal attribution required by Google for the Android robot -->
     <string name="about_attribution_android_robot">The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the Creative Commons 3.0 Attribution License.</string>
     <!-- Legal notice: keep the years, the name and GPLv3 as they are -->
-    <string name="about_footer">Copyright 2026–2027 Daniele Salvatore Albano. Licensed under GPLv3 or later, without warranty.</string>
+    <string name="about_footer">DroidPilot MCP modifications copyright 2026 Badhusha K. Upstream Android Remote Control MCP copyright 2026–2027 Daniele Salvatore Albano. Licensed under GPLv3 or later, without warranty.</string>
 
     <!-- Server tab: a card asking the user to star the project on GitHub -->
     <!-- Title of the card; Android Remote Control MCP is the app's name: keep it as is -->

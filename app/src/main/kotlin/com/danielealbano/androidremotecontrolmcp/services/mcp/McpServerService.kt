@@ -145,6 +145,7 @@ class McpServerService : Service() {
     private var mcpServer: McpServer? = null
     private var tunnelObserverJob: Job? = null
     private var approvalObserverJob: Job? = null
+    private var authConfigObserverJob: Job? = null
 
     /**
      * Tracks whether the LAST [onStartCommand] action was an explicit stop, or the service stopped itself because
@@ -404,6 +405,14 @@ class McpServerService : Service() {
                     }
                 }
 
+            // Observe live auth settings (bearer token, bearer/OAuth toggles) so token rotation takes effect immediately.
+            authConfigObserverJob =
+                coroutineScope.launch {
+                    settingsRepository.serverConfig.collect { updated ->
+                        mcpServer?.updateAuthConfig(updated)
+                    }
+                }
+
             Log.i(TAG, "MCP server started successfully on ${NetworkUtils.urlHost(config.bindHost)}:${config.port}")
         } catch (e: Exception) {
             // A start cancelled by a teardown is not a start failure.
@@ -461,6 +470,8 @@ class McpServerService : Service() {
         // Cancel the OAuth approval observer and clear any pending approval notification.
         approvalObserverJob?.cancel()
         approvalObserverJob = null
+        authConfigObserverJob?.cancel()
+        authConfigObserverJob = null
         OAuthApprovalNotifier.cancel(this)
         shellLifecycle.onServerStopping()
         idempotencyStore.onServerStopping()

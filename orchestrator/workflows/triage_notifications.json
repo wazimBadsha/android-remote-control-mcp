@@ -1,0 +1,32 @@
+{
+  "name": "triage_notifications",
+  "description": "List active notification apps from com.android.systemui status-bar nodes with optional case-insensitive keyword filter (keeps strict 7-tool UI allowlist).",
+  "risk_level": "read_only",
+  "params": {
+    "filter": {
+      "type": "string",
+      "required": false,
+      "default": "",
+      "description": "Optional app/keyword substring filter applied locally"
+    }
+  },
+  "steps": [
+    {
+      "step_id": "read-status-bar",
+      "tool": "android_get_screen_state",
+      "arguments": {
+        "include_screenshot": false,
+        "include_offscreen": false,
+        "include_hierarchy": false
+      },
+      "extract": "notifications",
+      "filter_param": "filter"
+    }
+  ],
+  "decision_hook": {
+    "enabled": true,
+    "purpose": "Classify active notification app labels into priority buckets without returning tool calls.",
+    "trigger_on": ["TRIAGE"],
+    "max_escalations": 1
+  }
+}

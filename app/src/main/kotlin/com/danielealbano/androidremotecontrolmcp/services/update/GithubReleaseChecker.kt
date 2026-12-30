@@ -1,5 +1,6 @@
 package com.danielealbano.androidremotecontrolmcp.services.update
 
+import com.danielealbano.androidremotecontrolmcp.brand.BrandConfig
 import com.danielealbano.androidremotecontrolmcp.di.IoDispatcher
 import com.danielealbano.androidremotecontrolmcp.utils.Logger
 import io.ktor.client.HttpClient
@@ -74,7 +75,13 @@ class GithubReleaseCheckerImpl
                 }
             }
 
-        private fun isWebUrl(url: String): Boolean = url.startsWith("https://") || url.startsWith("http://")
+        private fun isWebUrl(url: String): Boolean {
+            val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return false
+            return uri.scheme == "https" &&
+                uri.host.equals("github.com", ignoreCase = true) &&
+                uri.rawUserInfo == null &&
+                (uri.rawPath ?: "").startsWith(BrandConfig.RELEASES_PATH_PREFIX)
+        }
 
         private fun buildClient(): HttpClient =
             HttpClient(OkHttp) {
@@ -92,10 +99,9 @@ class GithubReleaseCheckerImpl
 
         companion object {
             private const val TAG = "MCP:UpdateChecker"
-            private const val LATEST_RELEASE_URL =
-                "https://api.github.com/repos/danielealbano/android-remote-control-mcp/releases/latest"
+            private const val LATEST_RELEASE_URL = BrandConfig.RELEASES_API_URL
             private const val GITHUB_ACCEPT = "application/vnd.github+json"
-            private const val USER_AGENT = "android-remote-control-mcp"
+            private const val USER_AGENT = BrandConfig.USER_AGENT
             private const val REQUEST_TIMEOUT_MS = 15_000L
             private const val CONNECT_TIMEOUT_MS = 10_000L
             private val json = Json { ignoreUnknownKeys = true }
