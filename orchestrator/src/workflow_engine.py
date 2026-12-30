@@ -16,6 +16,7 @@ from .gemini_decision import (
     GeminiDecisionError,
     MAX_ESCALATIONS_CAP,
 )
+from .local_decision import LocalFirstDecisionRouter, LocalOllamaDecisionClient
 from .mcp_client import ArcMcpClient, McpClientError
 from .policy import (
     ALLOWED_BASE_TOOLS,
@@ -61,6 +62,7 @@ _STEP_KEYS = frozenset(
         "step_id",
         "tool",
         "arguments",
+        "fallback_selectors",
         "extract",
         "filter_param",
         "target_metadata",
@@ -68,6 +70,15 @@ _STEP_KEYS = frozenset(
         "action_key",
     }
 )
+_SELECTOR_TOOLS: frozenset[str] = frozenset(
+    {
+        "android_wait_for_node",
+        "android_click_node",
+        "android_type_replace_text",
+        "android_scroll_to_node",
+    }
+)
+_FALLBACK_KEYS = frozenset({"by", "value", "exact_match"})
 _DECISION_HOOK_KEYS = frozenset({"enabled", "purpose", "trigger_on", "max_escalations"})
 _HOOK_TRIGGERS: frozenset[str] = frozenset(
     {"MISSING_NODE", "TRUNCATED_SCREEN", "UNEXPECTED_DIALOG", "TRIAGE"}
@@ -110,6 +121,7 @@ class WorkflowStepSpec:
     target_metadata: dict[str, Any] | None = None
     approval_hash: str | None = None
     action_key: str | None = None
+    fallback_selectors: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -431,6 +443,26 @@ def validate_workflow_spec(
         if action_key is not None and not isinstance(action_key, str):
             raise PolicyViolation("INVALID_WORKFLOW", f"steps[{idx}].action_key must be a string")
 
+        fb_raw = sdef.get("fallback_selectors", [])
+        if not isinstance(fb_raw, list) or len(fb_raw) > 5:
+            raise PolicyViolation("INVALID_WORKFLOW", f"steps[{idx}].fallback_selectors must be a list (<=5)")
+        if fb_raw and tool not in _SELECTOR_TOOLS:
+            raise PolicyViolation(
+                "INVALID_WORKFLOW",
+                f"steps[{idx}].fallback_selectors only supported on selector tools",
+            )
+        fallbacks: list[dict[str, Any]] = []
+        for fb_idx, fb in enumerate(fb_raw):
+            if not isinstance(fb, dict):
+                raise PolicyViolation("INVALID_WORKFLOW", f"steps[{idx}].fallback_selectors[{fb_idx}] must be an object")
+            extra_fb = sorted(set(fb.keys()) - _FALLBACK_KEYS)
+            if extra_fb:
+                raise PolicyViolation("INVALID_WORKFLOW", f"Unknown fallback_selector key(s): {extra_fb}")
+            if "by" not in fb or "value" not in fb:
+                raise PolicyViolation("INVALID_WORKFLOW", "fallback_selector requires 'by' and 'value'")
+            _check_template_refs(fb, params)
+            fallbacks.append(dict(fb))
+
         validated_steps.append(
             WorkflowStepSpec(
                 step_id=step_id,
@@ -441,6 +473,7 @@ def validate_workflow_spec(
                 target_metadata=dict(target_meta) if target_meta is not None else None,
                 approval_hash=approval_hash,
                 action_key=action_key,
+                fallback_selectors=tuple(fallbacks),
             )
         )
 
@@ -632,10 +665,10 @@ def run_workflow(
     approval_overrides: Mapping[str, str] | None = None,
     run_id: str | None = None,
     allow_gemini_decision: bool = False,
-    decision_client: GeminiDecisionClient | None = None,
+    decision_client: GeminiDecisionClient | LocalOllamaDecisionClient | LocalFirstDecisionRouter | None = None,
     max_escalations: int = MAX_ESCALATIONS_CAP,
 ) -> WorkflowRunResult:
-    """Execute a validated declarative workflow over ArcMcpClient with optional bounded Gemini escalation."""
+    """Execute a validated declarative workflow with fallback selectors and local-first bounded escalation."""
     spec = workflow if isinstance(workflow, WorkflowSpec) else load_workflow(workflow, workflows_dir)
     active_run_id = run_id or f"wf-{uuid.uuid4().hex[:12]}"
     redactor: SecretRedactor = client.redactor
@@ -698,17 +731,29 @@ def run_workflow(
                 step_id=step_label,
             )
         escalations_used += 1
-        dclient = decision_client or GeminiDecisionClient.from_env(redactor=redactor)
-        outcome = dclient.decide(
+        dclient = decision_client or LocalFirstDecisionRouter(
+            local_client=LocalOllamaDecisionClient.from_env(redactor=redactor),
+            allow_cloud_fallback=False,
+        )
+        raw_outcome = dclient.decide(
             purpose=spec.decision_hook.purpose,
             untrusted_context=context_text,
             trigger_code=trigger_code,
         )
+        if hasattr(raw_outcome, "outcome"):
+            outcome = raw_outcome.outcome
+            provider = raw_outcome.provider
+            decision_dict = raw_outcome.to_dict()
+        else:
+            outcome = raw_outcome
+            provider = "ollama_local" if isinstance(dclient, LocalOllamaDecisionClient) else "gemini_cloud"
+            decision_dict = outcome.to_dict()
+            decision_dict["provider"] = provider
         writer.emit(
             TelemetryRecord(
                 run_id=active_run_id,
                 step_id=f"decision-{escalations_used}-{step_label}",
-                tool="gemini_decision",
+                tool="local_decision" if provider == "ollama_local" else "gemini_decision",
                 latency_ms=outcome.latency_ms,
                 status="ok",
                 llm_tokens=outcome.total_tokens,
@@ -717,7 +762,7 @@ def run_workflow(
                 target_kind=client.target_kind,
             )
         )
-        decisions.append(outcome.to_dict())
+        decisions.append(decision_dict)
 
     try:
         runner.initialize_and_preflight()
@@ -734,16 +779,50 @@ def run_workflow(
                 approval_hash=approvals.get(wstep.step_id) or wstep.approval_hash,
                 action_key=wstep.action_key,
             )
-            res = runner.execute_step(step_spec)
+            used_fallback_idx: int | None = None
+            try:
+                res = runner.execute_step(step_spec)
+            except PolicyViolation as step_exc:
+                if step_exc.error_code != "MISSING_NODE" or not wstep.fallback_selectors:
+                    raise
+                res = None
+                last_exc: PolicyViolation = step_exc
+                for fb_idx, fb in enumerate(wstep.fallback_selectors):
+                    fb_resolved = {
+                        k: _substitute_value(v, bound_params, spec.params) for k, v in fb.items()
+                    }
+                    alt_args = {
+                        k: v for k, v in resolved_args.items() if k not in {"node_id", "by", "value", "exact_match"}
+                    }
+                    alt_args.update(fb_resolved)
+                    alt_spec = StepSpec(
+                        step_id=f"{wstep.step_id}-fb{fb_idx + 1}",
+                        tool=wstep.tool,
+                        arguments=alt_args,
+                        target_metadata=wstep.target_metadata,
+                        approval_hash=approvals.get(wstep.step_id) or wstep.approval_hash,
+                        action_key=wstep.action_key,
+                    )
+                    try:
+                        res = runner.execute_step(alt_spec)
+                        used_fallback_idx = fb_idx
+                        break
+                    except PolicyViolation as fb_exc:
+                        if fb_exc.error_code != "MISSING_NODE":
+                            raise
+                        last_exc = fb_exc
+                if res is None:
+                    raise last_exc
             safe_text = redactor.redact_text(res.text)
-            step_outputs.append(
-                {
-                    "step_id": wstep.step_id,
-                    "tool": wstep.tool,
-                    "status": "ok",
-                    "output_chars": len(safe_text),
-                }
-            )
+            step_out: dict[str, Any] = {
+                "step_id": wstep.step_id,
+                "tool": wstep.tool,
+                "status": "ok",
+                "output_chars": len(safe_text),
+            }
+            if used_fallback_idx is not None:
+                step_out["fallback_selector_used"] = used_fallback_idx
+            step_outputs.append(step_out)
             if wstep.extract == "notifications":
                 kw = str(bound_params.get(wstep.filter_param, "")) if wstep.filter_param else ""
                 extracted["notifications"] = extract_status_bar_notifications(safe_text, keyword=kw)

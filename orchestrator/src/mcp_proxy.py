@@ -39,21 +39,25 @@ from .screen_digest import diff_screen_states, digest_screen_state
 from .telemetry import SecretRedactor, TelemetryRecord, TelemetryWriter, summarize_latencies
 from .workflow_engine import (
     DEFAULT_WORKFLOWS_DIR,
+    READ_ONLY_TOOLS,
     list_workflows,
     run_workflow,
     save_workflow,
+    validate_workflow_spec,
 )
 
 PROXY_NAME = "arc-orchestrator-proxy"
 PROXY_VERSION = "0.1.0"
 MAX_HTTP_BODY_BYTES = 1024 * 1024
 MAX_BATCH_STEPS = 8
+MAX_RECORDED_STEPS = 32
 MACRO_TOOLS: frozenset[str] = frozenset(
     {
         "arc_list_workflows",
         "arc_run_workflow",
         "arc_save_workflow",
         "arc_run_batch",
+        "arc_export_recorded_workflow",
         "arc_health_check",
     }
 )
@@ -202,6 +206,21 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "arc_export_recorded_workflow",
+        "description": "Export successful allowlisted session calls into a reusable 0-token JSON workflow (optionally saving it).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["name", "description"],
+            "additionalProperties": False,
+            "properties": {
+                "name": {"type": "string"},
+                "description": {"type": "string"},
+                "save": {"type": "boolean"},
+                "clear": {"type": "boolean"},
+            },
+        },
+    },
+    {
         "name": "arc_health_check",
         "description": "Check upstream ARC MCP connectivity, keep-alive reuse, version, and exposed shell tools.",
         "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
@@ -249,6 +268,20 @@ class ArcMcpProxy:
         self._registry: ToolRegistry | None = None
         self._initialized_upstream = False
         self._last_screen_text: str | None = None
+        self._recorded_steps: list[dict[str, Any]] = []
+
+    def _record_step(self, step_id: str, tool_base: str, arguments: Mapping[str, Any]) -> None:
+        if tool_base not in ALLOWED_BASE_TOOLS:
+            return
+        if len(self._recorded_steps) >= MAX_RECORDED_STEPS:
+            return
+        self._recorded_steps.append(
+            {
+                "step_id": f"rec-{len(self._recorded_steps) + 1}-{step_id}"[:60],
+                "tool": tool_base,
+                "arguments": self.client.redactor.redact_obj(dict(arguments)),
+            }
+        )
 
     def _ensure_upstream(self) -> ToolRegistry:
         if not self._initialized_upstream:
@@ -391,6 +424,7 @@ class ArcMcpProxy:
                     step_entry["text"] = safe_text[:300]
 
                 latency = (time.perf_counter() - t0) * 1000.0
+                self._record_step(step_id, base, validated_args)
                 rec = self.telemetry.emit(
                     TelemetryRecord(
                         run_id="batch",
@@ -505,6 +539,31 @@ class ArcMcpProxy:
                 is_error=(result.status != "ok"),
             )
 
+        if name == "arc_export_recorded_workflow":
+            allowed_keys = {"name", "description", "save", "clear"}
+            extra = sorted(set(arguments.keys()) - allowed_keys)
+            if extra:
+                raise PolicyViolation("INVALID_PARAMS", f"arc_export_recorded_workflow unknown arg(s): {extra}")
+            if not self._recorded_steps:
+                raise PolicyViolation("INVALID_WORKFLOW", "No successful allowlisted steps recorded in this session")
+            risk = "read_only" if all(s["tool"] in READ_ONLY_TOOLS for s in self._recorded_steps) else "side_effect"
+            raw_spec: dict[str, Any] = {
+                "name": arguments.get("name"),
+                "description": arguments.get("description"),
+                "risk_level": risk,
+                "params": {},
+                "steps": list(self._recorded_steps),
+            }
+            validate_workflow_spec(raw_spec)
+            saved_path = None
+            if arguments.get("save", False) is True:
+                saved_path = str(save_workflow(raw_spec, workflows_dir=self.workflows_dir))
+            if arguments.get("clear", False) is True:
+                self._recorded_steps.clear()
+            return _text_tool_result(
+                {"workflow": raw_spec, "saved": saved_path is not None, "path": saved_path}
+            )
+
         if name == "arc_run_batch":
             return self._handle_run_batch(arguments)
 
@@ -551,6 +610,8 @@ class ArcMcpProxy:
                 target_kind=self.client.target_kind,
             )
         )
+        if not res.is_error:
+            self._record_step(base, base, validated_args)
         return _text_tool_result(self.client.redactor.redact_text(res.text), is_error=res.is_error)
 
     def handle_request(self, payload: Any) -> dict[str, Any] | None:
