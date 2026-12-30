@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -248,6 +249,227 @@ class ScreenDigestAndBatchTests(unittest.TestCase):
             self.assertEqual(mid_body["status"], "halted")
             self.assertEqual(mid_body["error_code"], "MISSING_NODE")
             self.assertEqual(mid_body["steps_executed"], 2)
+
+    def test_screen_cache_hit_ttl_expiry_and_mutation_invalidation(self) -> None:
+        transport, calls = _batch_mock_transport()
+        with tempfile.TemporaryDirectory() as tmp:
+            client = ArcMcpClient(
+                url="http://127.0.0.1:8080/mcp",
+                bearer_token="tok-cache-ttl-1111",
+                transport=transport,
+            )
+            with self.assertRaises(ValueError):
+                ArcMcpProxy(client=client, screen_cache_ttl_ms=-1)
+            with self.assertRaises(ValueError):
+                ArcMcpProxy(client=client, screen_cache_ttl_ms=True)  # type: ignore[arg-type]
+
+            proxy = ArcMcpProxy(
+                client=client,
+                workflows_dir=Path(tmp) / "wf",
+                telemetry_path=Path(tmp) / "t.jsonl",
+                ledger_path=Path(tmp) / "l.json",
+                screen_cache_ttl_ms=250,
+            )
+
+            def _get_screen_calls() -> int:
+                return sum(
+                    1
+                    for c in calls
+                    if c.get("method") == "tools/call" and c["params"]["name"] == "android_get_screen_state"
+                )
+
+            # Call 1 (miss) + Call 2 (hit within TTL)
+            r1 = proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "android_get_screen_state", "arguments": {"include_screenshot": False}}}
+            )
+            r2 = proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "android_get_screen_state", "arguments": {}}}
+            )
+            self.assertFalse(r1["result"]["isError"])
+            self.assertFalse(r2["result"]["isError"])
+            self.assertEqual(r1["result"]["content"][0]["text"], r2["result"]["content"][0]["text"])
+            self.assertEqual(_get_screen_calls(), 1)
+            self.assertEqual(proxy._screen_cache_hits, 1)
+            self.assertEqual(proxy._screen_cache_misses, 1)
+
+            # Different arguments miss cache
+            proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "android_get_screen_state", "arguments": {"include_offscreen": True}}}
+            )
+            self.assertEqual(_get_screen_calls(), 2)
+
+            # Mutating tool immediately invalidates cache
+            proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "android_click_node", "arguments": {"node_id": "node_a2"}}}
+            )
+            self.assertEqual(len(proxy._screen_cache), 0)
+            proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "android_get_screen_state", "arguments": {"include_screenshot": False}}}
+            )
+            self.assertEqual(_get_screen_calls(), 3)
+
+            # Wait past TTL -> expires and refetches
+            time.sleep(0.30)
+            proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "android_get_screen_state", "arguments": {"include_screenshot": False}}}
+            )
+            self.assertEqual(_get_screen_calls(), 4)
+
+    def test_screen_cache_disabled_with_zero_ttl_and_never_caches_unsafe_or_error(self) -> None:
+        tools = [{"name": n} for n in sorted(ALLOWED_BASE_TOOLS)]
+        mode = {"kind": "truncated"}
+        screen_calls = 0
+
+        def _unsafe_transport(_url, _headers, payload, _timeout):
+            nonlocal screen_calls
+            method = payload.get("method")
+            rpc_id = payload.get("id")
+            if method == "initialize":
+                res = {"protocolVersion": "2025-03-26", "serverInfo": {"version": "1.14.0"}}
+            elif method == "tools/list":
+                res = {"tools": tools}
+            elif method == "tools/call" and payload["params"]["name"] == "android_get_screen_state":
+                screen_calls += 1
+                if mode["kind"] == "truncated":
+                    res = {"content": [{"type": "text", "text": "node_a1\tTextView\tHello\t-\t-\t0,0,10,10\ton,ena\n...truncated"}]}
+                elif mode["kind"] == "login":
+                    res = {"content": [{"type": "text", "text": _build_bloated_screen(include_pwd=True)}]}
+                elif mode["kind"] == "error":
+                    res = {"isError": True, "content": [{"type": "text", "text": "bridge error"}]}
+                else:
+                    res = {"content": [{"type": "text", "text": _build_bloated_screen()}]}
+            else:
+                res = {"content": [{"type": "text", "text": "ok"}]}
+            return 200, {"Content-Type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": res})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = ArcMcpClient(
+                url="http://127.0.0.1:8080/mcp",
+                bearer_token="tok-unsafe-cache-2222",
+                transport=_unsafe_transport,
+            )
+            proxy = ArcMcpProxy(
+                client=client,
+                workflows_dir=Path(tmp) / "wf",
+                telemetry_path=Path(tmp) / "t.jsonl",
+                ledger_path=Path(tmp) / "l.json",
+                screen_cache_ttl_ms=5000,
+            )
+
+            for kind, expected_code in (("truncated", "TRUNCATED_SCREEN"), ("login", "LOGIN_REQUIRED")):
+                mode["kind"] = kind
+                resp = proxy.handle_request(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "android_get_screen_state", "arguments": {}}}
+                )
+                self.assertTrue(resp["result"]["isError"])
+                self.assertEqual(json.loads(resp["result"]["content"][0]["text"])["error_code"], expected_code)
+                self.assertEqual(len(proxy._screen_cache), 0)
+                self.assertIsNone(proxy._last_screen_text)
+
+            mode["kind"] = "error"
+            err_resp = proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "android_get_screen_state", "arguments": {}}}
+            )
+            self.assertTrue(err_resp["result"]["isError"])
+            self.assertEqual(len(proxy._screen_cache), 0)
+            self.assertIsNone(proxy._last_screen_text)
+
+            # TTL=0 disables caching completely
+            mode["kind"] = "ok"
+            no_cache_proxy = ArcMcpProxy(
+                client=client,
+                workflows_dir=Path(tmp) / "wf2",
+                telemetry_path=Path(tmp) / "t2.jsonl",
+                ledger_path=Path(tmp) / "l2.json",
+                screen_cache_ttl_ms=0,
+            )
+            before = screen_calls
+            no_cache_proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "android_get_screen_state", "arguments": {}}}
+            )
+            no_cache_proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "android_get_screen_state", "arguments": {}}}
+            )
+            self.assertEqual(screen_calls - before, 2)
+
+    def test_arc_screen_diff_baseline_cache_hit_and_post_mutation_delta(self) -> None:
+        transport, calls = _batch_mock_transport()
+        with tempfile.TemporaryDirectory() as tmp:
+            client = ArcMcpClient(
+                url="http://127.0.0.1:8080/mcp",
+                bearer_token="tok-diff-3333",
+                transport=transport,
+            )
+            proxy = ArcMcpProxy(
+                client=client,
+                workflows_dir=Path(tmp) / "wf",
+                telemetry_path=Path(tmp) / "t.jsonl",
+                ledger_path=Path(tmp) / "l.json",
+                screen_cache_ttl_ms=5000,
+            )
+
+            def _get_screen_calls() -> int:
+                return sum(
+                    1
+                    for c in calls
+                    if c.get("method") == "tools/call" and c["params"]["name"] == "android_get_screen_state"
+                )
+
+            # 1. Baseline call (cache miss -> fetches screen 1)
+            r1 = proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "arc_screen_diff", "arguments": {}}}
+            )
+            self.assertFalse(r1["result"]["isError"])
+            b1 = json.loads(r1["result"]["content"][0]["text"])
+            self.assertTrue(b1["baseline"])
+            self.assertFalse(b1["changed"])
+            self.assertFalse(b1["cache_hit"])
+            self.assertEqual(b1["llm_tokens"], 0)
+            self.assertEqual(b1["mode"], "digest")
+            self.assertEqual(_get_screen_calls(), 1)
+
+            # 2. Immediate second call (cache hit -> 0 extra upstream round-trips)
+            r2 = proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "arc_screen_diff", "arguments": {}}}
+            )
+            b2 = json.loads(r2["result"]["content"][0]["text"])
+            self.assertFalse(b2["baseline"])
+            self.assertFalse(b2["changed"])
+            self.assertTrue(b2["cache_hit"])
+            self.assertEqual(b2["screen_hash"], b1["screen_hash"])
+            self.assertEqual(b2["added"], [])
+            self.assertEqual(b2["removed"], [])
+            self.assertEqual(b2["modified"], [])
+            self.assertEqual(b2["llm_tokens"], 0)
+            self.assertEqual(_get_screen_calls(), 1)
+
+            # 3. Mutate -> invalidates cache (keeps baseline _last_screen_text) -> diff shows delta
+            proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "android_click_node", "arguments": {"node_id": "node_a2"}}}
+            )
+            r3 = proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "arc_screen_diff", "arguments": {}}}
+            )
+            b3 = json.loads(r3["result"]["content"][0]["text"])
+            self.assertFalse(b3["baseline"])
+            self.assertTrue(b3["changed"])
+            self.assertFalse(b3["cache_hit"])
+            self.assertEqual(b3["prev_hash"], b1["screen_hash"])
+            self.assertEqual(b3["screen_hash"], b3["curr_hash"])
+            self.assertEqual(len(b3["added"]), 1)
+            self.assertEqual(len(b3["modified"]), 1)
+            self.assertGreaterEqual(b3["reduction_pct"], 0.0)
+            self.assertEqual(b3["llm_tokens"], 0)
+            self.assertEqual(_get_screen_calls(), 2)
+
+            # 4. Health check surfaces cache counters
+            health = proxy.handle_request(
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "arc_health_check", "arguments": {}}}
+            )
+            hdata = json.loads(health["result"]["content"][0]["text"])
+            self.assertEqual(hdata["screen_cache_ttl_ms"], 5000)
+            self.assertEqual(hdata["screen_cache_hits"], 1)
+            self.assertEqual(hdata["screen_cache_misses"], 2)
 
 
 if __name__ == "__main__":

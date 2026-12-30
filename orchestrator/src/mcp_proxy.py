@@ -51,12 +51,14 @@ PROXY_VERSION = "0.1.0"
 MAX_HTTP_BODY_BYTES = 1024 * 1024
 MAX_BATCH_STEPS = 8
 MAX_RECORDED_STEPS = 32
+DEFAULT_SCREEN_CACHE_TTL_MS = 1500
 MACRO_TOOLS: frozenset[str] = frozenset(
     {
         "arc_list_workflows",
         "arc_run_workflow",
         "arc_save_workflow",
         "arc_run_batch",
+        "arc_screen_diff",
         "arc_export_recorded_workflow",
         "arc_health_check",
     }
@@ -206,6 +208,22 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "arc_screen_diff",
+        "description": "Fetch (or read cached) screen state, diff against the previous baseline snapshot, and return compact delta JSON at 0 LLM tokens.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "include_offscreen": {"type": "boolean"},
+                "include_hierarchy": {"type": "boolean"},
+                "cursor": {"type": "string"},
+                "max_nodes": {"type": "integer"},
+                "force_refresh": {"type": "boolean"},
+                "include_systemui": {"type": "boolean"},
+            },
+        },
+    },
+    {
         "name": "arc_export_recorded_workflow",
         "description": "Export successful allowlisted session calls into a reusable 0-token JSON workflow (optionally saving it).",
         "inputSchema": {
@@ -242,7 +260,7 @@ def _rpc_error(rpc_id: Any, code: int, message: str) -> dict[str, Any]:
 
 
 class ArcMcpProxy:
-    """Thread-safe MCP proxy exposing 7 allowlisted UI tools + 4 macro tools."""
+    """Thread-safe MCP proxy exposing 7 allowlisted UI tools + 7 macro tools."""
 
     def __init__(
         self,
@@ -252,7 +270,14 @@ class ArcMcpProxy:
         telemetry_path: str | Path | None = None,
         ledger_path: str | Path | None = None,
         strict_tool_check: bool = True,
+        screen_cache_ttl_ms: int = DEFAULT_SCREEN_CACHE_TTL_MS,
     ) -> None:
+        if (
+            isinstance(screen_cache_ttl_ms, bool)
+            or not isinstance(screen_cache_ttl_ms, int)
+            or screen_cache_ttl_ms < 0
+        ):
+            raise ValueError("screen_cache_ttl_ms must be a non-negative integer")
         self.client = client
         self.workflows_dir = Path(workflows_dir)
         tmp_dir = Path(tempfile.gettempdir())
@@ -264,11 +289,46 @@ class ArcMcpProxy:
             Path(ledger_path) if ledger_path else tmp_dir / "arc_proxy_ledger.json"
         )
         self.strict_tool_check = strict_tool_check
+        self.screen_cache_ttl_ms = screen_cache_ttl_ms
         self._lock = threading.Lock()
         self._registry: ToolRegistry | None = None
         self._initialized_upstream = False
         self._last_screen_text: str | None = None
+        self._screen_cache: dict[str, tuple[float, str]] = {}
+        self._screen_cache_hits = 0
+        self._screen_cache_misses = 0
         self._recorded_steps: list[dict[str, Any]] = []
+
+    def _screen_cache_key(self, arguments: Mapping[str, Any]) -> str:
+        normalized = dict(arguments)
+        normalized.setdefault("include_screenshot", False)
+        return json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+
+    def _get_cached_screen(self, arguments: Mapping[str, Any]) -> str | None:
+        if self.screen_cache_ttl_ms <= 0:
+            self._screen_cache_misses += 1
+            return None
+        key = self._screen_cache_key(arguments)
+        entry = self._screen_cache.get(key)
+        if entry is None:
+            self._screen_cache_misses += 1
+            return None
+        stored_at, safe_text = entry
+        if (time.monotonic() - stored_at) * 1000.0 <= self.screen_cache_ttl_ms:
+            self._screen_cache_hits += 1
+            return safe_text
+        self._screen_cache.pop(key, None)
+        self._screen_cache_misses += 1
+        return None
+
+    def _store_cached_screen(self, arguments: Mapping[str, Any], safe_text: str) -> None:
+        if self.screen_cache_ttl_ms <= 0:
+            return
+        key = self._screen_cache_key(arguments)
+        self._screen_cache[key] = (time.monotonic(), safe_text)
+
+    def _invalidate_screen_cache(self) -> None:
+        self._screen_cache.clear()
 
     def _record_step(self, step_id: str, tool_base: str, arguments: Mapping[str, Any]) -> None:
         if tool_base not in ALLOWED_BASE_TOOLS:
@@ -326,6 +386,10 @@ class ArcMcpProxy:
                 "missing_allowlisted": missing,
                 "conn_opens": ka.connection_opens if ka else None,
                 "conn_reused": ka.reused_requests if ka else None,
+                "screen_cache_ttl_ms": self.screen_cache_ttl_ms,
+                "screen_cache_hits": self._screen_cache_hits,
+                "screen_cache_misses": self._screen_cache_misses,
+                "screen_cache_entries": len(self._screen_cache),
             }
         )
 
@@ -392,9 +456,22 @@ class ArcMcpProxy:
                         max_attempts=1,
                     )
 
-                res = self.client.call_tool(resolved, validated_args)
+                if base != "android_get_screen_state":
+                    self._invalidate_screen_cache()
+                try:
+                    res = self.client.call_tool(resolved, validated_args)
+                finally:
+                    if base != "android_get_screen_state":
+                        self._invalidate_screen_cache()
                 if base == "android_get_screen_state":
-                    inspect_screen_state(res.data if res.data is not None else res.text, step_id=step_id)
+                    if res.is_error:
+                        self._invalidate_screen_cache()
+                        raise PolicyViolation("TOOL_CALL_ERROR", f"{base} returned error state", step_id=step_id)
+                    try:
+                        inspect_screen_state(res.data if res.data is not None else res.text, step_id=step_id)
+                    except PolicyViolation:
+                        self._invalidate_screen_cache()
+                        raise
                 elif base in {"android_wait_for_node", "android_scroll_to_node"}:
                     used = assert_node_found(base, res.text, res.data, res.is_error, step_id=step_id)
                     if base == "android_scroll_to_node":
@@ -420,6 +497,7 @@ class ArcMcpProxy:
                         step_entry["text"] = safe_text
                     prev_screen = safe_text
                     self._last_screen_text = safe_text
+                    self._store_cached_screen(validated_args, safe_text)
                 else:
                     step_entry["text"] = safe_text[:300]
 
@@ -489,6 +567,117 @@ class ArcMcpProxy:
             is_error=(overall_status != "ok"),
         )
 
+    def _handle_screen_diff(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        allowed_keys = {
+            "include_offscreen",
+            "include_hierarchy",
+            "cursor",
+            "max_nodes",
+            "force_refresh",
+            "include_systemui",
+        }
+        extra = sorted(set(arguments.keys()) - allowed_keys)
+        if extra:
+            raise PolicyViolation("INVALID_PARAMS", f"arc_screen_diff unknown arg(s): {extra}")
+        max_nodes = arguments.get("max_nodes", 40)
+        force_refresh = arguments.get("force_refresh", False)
+        include_systemui = arguments.get("include_systemui", False)
+        if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or not (1 <= max_nodes <= 200):
+            raise PolicyViolation("INVALID_PARAMS", "max_nodes must be an integer in 1..200")
+        if not isinstance(force_refresh, bool) or not isinstance(include_systemui, bool):
+            raise PolicyViolation("INVALID_PARAMS", "force_refresh and include_systemui must be booleans")
+
+        screen_args: dict[str, Any] = {"include_screenshot": False}
+        for opt_key in ("include_offscreen", "include_hierarchy", "cursor"):
+            if opt_key in arguments:
+                screen_args[opt_key] = arguments[opt_key]
+        _, _, clean_args = validate_tool_call(
+            "android_get_screen_state", screen_args, registry=self._registry, step_id="arc-screen-diff"
+        )
+
+        t0 = time.perf_counter()
+        cached_text = None if force_refresh else self._get_cached_screen(clean_args)
+        if cached_text is not None:
+            safe_text = cached_text
+            cache_hit = True
+        else:
+            registry = self._ensure_upstream()
+            _, resolved, validated_args = validate_tool_call(
+                "android_get_screen_state", clean_args, registry=registry, step_id="arc-screen-diff"
+            )
+            res = self.client.call_tool(resolved, validated_args)
+            if res.is_error:
+                self._invalidate_screen_cache()
+                raise PolicyViolation("TOOL_CALL_ERROR", "android_get_screen_state returned error state", step_id="arc-screen-diff")
+            try:
+                inspect_screen_state(res.data if res.data is not None else res.text, step_id="arc-screen-diff")
+            except PolicyViolation:
+                self._invalidate_screen_cache()
+                raise
+            safe_text = self.client.redactor.redact_text(res.text)
+            self._store_cached_screen(validated_args, safe_text)
+            cache_hit = False
+
+        prev_text = self._last_screen_text
+        if prev_text is None:
+            digest = digest_screen_state(
+                safe_text,
+                max_nodes=max_nodes,
+                include_systemui=include_systemui,
+                redactor=self.client.redactor,
+            )
+            payload_out: dict[str, Any] = {
+                **digest,
+                "baseline": True,
+                "changed": False,
+                "added": [],
+                "removed": [],
+                "modified": [],
+                "cache_hit": cache_hit,
+                "llm_tokens": 0,
+            }
+        else:
+            diff = diff_screen_states(
+                prev_text,
+                safe_text,
+                max_changes=max_nodes,
+                include_systemui=include_systemui,
+                redactor=self.client.redactor,
+            )
+            diff_chars = len(json.dumps(diff, ensure_ascii=False, separators=(",", ":")))
+            raw_chars = len(safe_text)
+            reduction = (
+                max(0.0, round((1.0 - (diff_chars / raw_chars)) * 100.0, 1))
+                if raw_chars > 0
+                else 0.0
+            )
+            payload_out = {
+                **diff,
+                "screen_hash": diff["curr_hash"],
+                "baseline": False,
+                "raw_chars": raw_chars,
+                "diff_chars": diff_chars,
+                "reduction_pct": reduction,
+                "cache_hit": cache_hit,
+                "llm_tokens": 0,
+            }
+
+        self._last_screen_text = safe_text
+        self.telemetry.emit(
+            TelemetryRecord(
+                run_id="proxy",
+                step_id="arc-screen-diff",
+                tool="android_get_screen_state",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                status="ok",
+                llm_tokens=0,
+                error_code=None,
+                server_version=self.client.server_version,
+                target_kind=self.client.target_kind,
+            )
+        )
+        return _text_tool_result(self.client.redactor.redact_obj(payload_out))
+
     def _handle_macro(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         if name == "arc_list_workflows":
             if arguments:
@@ -521,19 +710,23 @@ class ArcMcpProxy:
             max_esc = arguments.get("max_escalations", MAX_ESCALATIONS_CAP)
             if isinstance(max_esc, bool) or not isinstance(max_esc, int):
                 raise PolicyViolation("INVALID_PARAMS", "max_escalations must be an integer")
-            result = run_workflow(
-                wf_name,
-                arguments.get("params"),
-                client=self.client,
-                workflows_dir=self.workflows_dir,
-                telemetry=self.telemetry,
-                ledger=self.ledger,
-                allow_side_effects=allow_side,
-                strict_tool_check=self.strict_tool_check,
-                approval_overrides=arguments.get("approval_overrides"),
-                allow_gemini_decision=allow_gem,
-                max_escalations=max_esc,
-            )
+            self._invalidate_screen_cache()
+            try:
+                result = run_workflow(
+                    wf_name,
+                    arguments.get("params"),
+                    client=self.client,
+                    workflows_dir=self.workflows_dir,
+                    telemetry=self.telemetry,
+                    ledger=self.ledger,
+                    allow_side_effects=allow_side,
+                    strict_tool_check=self.strict_tool_check,
+                    approval_overrides=arguments.get("approval_overrides"),
+                    allow_gemini_decision=allow_gem,
+                    max_escalations=max_esc,
+                )
+            finally:
+                self._invalidate_screen_cache()
             return _text_tool_result(
                 self.client.redactor.redact_obj(result.to_dict()),
                 is_error=(result.status != "ok"),
@@ -567,6 +760,9 @@ class ArcMcpProxy:
         if name == "arc_run_batch":
             return self._handle_run_batch(arguments)
 
+        if name == "arc_screen_diff":
+            return self._handle_screen_diff(arguments)
+
         if name == "arc_health_check":
             return self._handle_health_check()
 
@@ -575,6 +771,25 @@ class ArcMcpProxy:
     def _handle_proxied_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         # Pre-network strict allowlist check BEFORE any upstream RPC call.
         base, _, validated_args = validate_tool_call(name, arguments, registry=self._registry)
+        t0 = time.perf_counter()
+        if base == "android_get_screen_state":
+            cached_text = self._get_cached_screen(validated_args)
+            if cached_text is not None:
+                self.telemetry.emit(
+                    TelemetryRecord(
+                        run_id="proxy",
+                        step_id=f"proxy-{base}",
+                        tool=base,
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        status="ok",
+                        llm_tokens=0,
+                        error_code=None,
+                        server_version=self.client.server_version,
+                        target_kind=self.client.target_kind,
+                    )
+                )
+                return _text_tool_result(cached_text, is_error=False)
+
         registry = self._ensure_upstream()
         base, resolved, validated_args = validate_tool_call(name, validated_args, registry=registry)
 
@@ -590,9 +805,26 @@ class ArcMcpProxy:
                 max_attempts=1,
             )
 
-        res = self.client.call_tool(resolved, validated_args)
+        if base != "android_get_screen_state":
+            self._invalidate_screen_cache()
+        try:
+            res = self.client.call_tool(resolved, validated_args)
+        finally:
+            if base != "android_get_screen_state":
+                self._invalidate_screen_cache()
+
+        safe_text = self.client.redactor.redact_text(res.text)
         if base == "android_get_screen_state":
-            inspect_screen_state(res.data if res.data is not None else res.text, step_id=f"proxy-{base}")
+            if res.is_error:
+                self._invalidate_screen_cache()
+            else:
+                try:
+                    inspect_screen_state(res.data if res.data is not None else res.text, step_id=f"proxy-{base}")
+                except PolicyViolation:
+                    self._invalidate_screen_cache()
+                    raise
+                self._store_cached_screen(validated_args, safe_text)
+                self._last_screen_text = safe_text
         elif base in {"android_wait_for_node", "android_scroll_to_node"}:
             assert_node_found(base, res.text, res.data, res.is_error, step_id=f"proxy-{base}")
             inspect_screen_state(res.data if res.data is not None else res.text, step_id=f"proxy-{base}")
@@ -602,7 +834,7 @@ class ArcMcpProxy:
                 run_id="proxy",
                 step_id=f"proxy-{base}",
                 tool=base,
-                latency_ms=0.0,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
                 status="error" if res.is_error else "ok",
                 llm_tokens=0,
                 error_code="TOOL_CALL_ERROR" if res.is_error else None,
@@ -612,7 +844,7 @@ class ArcMcpProxy:
         )
         if not res.is_error:
             self._record_step(base, base, validated_args)
-        return _text_tool_result(self.client.redactor.redact_text(res.text), is_error=res.is_error)
+        return _text_tool_result(safe_text, is_error=res.is_error)
 
     def handle_request(self, payload: Any) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 request dict; return None for notifications."""
@@ -758,6 +990,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--trace-path", default=None)
     parser.add_argument("--ledger-path", default=None)
     parser.add_argument("--allow-shell-discovery", action="store_true")
+    parser.add_argument("--screen-cache-ttl-ms", type=int, default=DEFAULT_SCREEN_CACHE_TTL_MS)
     return parser.parse_args(argv)
 
 
@@ -788,6 +1021,7 @@ def main(argv: list[str] | None = None) -> int:
         telemetry_path=args.trace_path,
         ledger_path=args.ledger_path,
         strict_tool_check=not args.allow_shell_discovery,
+        screen_cache_ttl_ms=args.screen_cache_ttl_ms,
     )
     try:
         if args.transport == "stdio":

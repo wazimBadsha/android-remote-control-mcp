@@ -492,7 +492,13 @@ def inspect_screen_state(payload: Any, step_id: str | None = None) -> ScreenInsp
         line for line in raw_text.splitlines() if not _LEGEND_LINE_RE.match(line)
     ]
     filtered_text = "\n".join(filtered_lines)
-    line_pwd = bool(_PWD_LINE_RE.search(filtered_text))
+    tsv_pwd = any(
+        len(cols := line.split("\t")) >= 7
+        and "pwd" in {tok.strip().lower() for tok in cols[6].split(",")}
+        for line in filtered_lines
+        if line.startswith("node_")
+    )
+    line_pwd = bool(_PWD_LINE_RE.search(filtered_text)) or tsv_pwd
     login_wall = bool(_LOGIN_WALL_RE.search(filtered_text))
 
     if struct_pwd or line_pwd or login_wall:
