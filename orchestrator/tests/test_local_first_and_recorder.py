@@ -10,8 +10,10 @@ from pathlib import Path
 from orchestrator.src.gemini_decision import GeminiDecisionClient, GeminiDecisionError
 from orchestrator.src.local_decision import (
     DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_TIMEOUT_SEC,
     LocalFirstDecisionRouter,
     LocalOllamaDecisionClient,
+    OLLAMA_DECISION_FORMAT_SCHEMA,
 )
 from orchestrator.src.mcp_client import ArcMcpClient
 from orchestrator.src.mcp_proxy import ArcMcpProxy
@@ -22,7 +24,8 @@ from orchestrator.src.workflow_engine import load_workflow, run_workflow, valida
 
 def _ollama_ok(obj: dict, prompt_eval: int = 90, eval_count: int = 25):
     def _transport(_url, _headers, payload, _timeout):
-        assert payload["format"] == "json"
+        assert payload["format"] == OLLAMA_DECISION_FORMAT_SCHEMA
+        assert payload["options"]["num_predict"] == 220
         assert payload["stream"] is False
         body = {
             "message": {"content": json.dumps(obj)},
@@ -74,6 +77,7 @@ class LocalFirstAndRecorderTests(unittest.TestCase):
         }
         client = LocalOllamaDecisionClient(transport=_ollama_ok(good, 70, 20))
         self.assertEqual(client.model, DEFAULT_OLLAMA_MODEL)
+        self.assertGreaterEqual(DEFAULT_OLLAMA_TIMEOUT_SEC, 90.0)
         out = client.decide(purpose="triage", untrusted_context="Battery", trigger_code="TRIAGE")
         self.assertEqual(out.result.match_score, 91)
         self.assertEqual(out.total_tokens, 90)
