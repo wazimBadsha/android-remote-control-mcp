@@ -1,0 +1,72 @@
+{
+  "name": "settings_battery_check",
+  "description": "Open Android Settings, wait for Settings header, scroll to Battery, and capture non-screenshot state.",
+  "risk_level": "read_only",
+  "params": {
+    "target_label": {
+      "type": "string",
+      "required": false,
+      "default": "Battery",
+      "description": "Top-level Settings label to scroll into view"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "required": false,
+      "default": 5000,
+      "description": "Wait timeout in milliseconds (1..30000)"
+    }
+  },
+  "steps": [
+    {
+      "step_id": "open-settings",
+      "tool": "android_open_app",
+      "arguments": {
+        "package_id": "com.android.settings"
+      }
+    },
+    {
+      "step_id": "wait-settings",
+      "tool": "android_wait_for_node",
+      "arguments": {
+        "by": "text",
+        "value": "Settings",
+        "timeout": "{{timeout_ms}}"
+      }
+    },
+    {
+      "step_id": "screen-top",
+      "tool": "android_get_screen_state",
+      "arguments": {
+        "include_screenshot": false,
+        "include_offscreen": true,
+        "include_hierarchy": true
+      },
+      "extract": "screen_summary"
+    },
+    {
+      "step_id": "scroll-battery",
+      "tool": "android_scroll_to_node",
+      "arguments": {
+        "by": "text",
+        "value": "{{target_label}}",
+        "direction": "down"
+      }
+    },
+    {
+      "step_id": "screen-bottom",
+      "tool": "android_get_screen_state",
+      "arguments": {
+        "include_screenshot": false,
+        "include_offscreen": true,
+        "include_hierarchy": true
+      },
+      "extract": "screen_summary"
+    }
+  ],
+  "decision_hook": {
+    "enabled": true,
+    "purpose": "Suggest a recovery hint when Settings opens on a subpage or a row label shifts.",
+    "trigger_on": ["MISSING_NODE"],
+    "max_escalations": 1
+  }
+}

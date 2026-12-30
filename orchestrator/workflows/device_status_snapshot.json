@@ -1,0 +1,41 @@
+{
+  "name": "device_status_snapshot",
+  "description": "Capture focused window metadata and active status-bar notification apps using read-only screen state (0 tokens, no notification body read).",
+  "risk_level": "read_only",
+  "params": {
+    "include_hierarchy": {
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "description": "Include accessibility hierarchy section in screen capture"
+    }
+  },
+  "steps": [
+    {
+      "step_id": "snapshot-screen",
+      "tool": "android_get_screen_state",
+      "arguments": {
+        "include_screenshot": false,
+        "include_offscreen": false,
+        "include_hierarchy": "{{include_hierarchy}}"
+      },
+      "extract": "screen_summary"
+    },
+    {
+      "step_id": "snapshot-notifications",
+      "tool": "android_get_screen_state",
+      "arguments": {
+        "include_screenshot": false,
+        "include_offscreen": false,
+        "include_hierarchy": false
+      },
+      "extract": "notifications"
+    }
+  ],
+  "decision_hook": {
+    "enabled": false,
+    "purpose": "Pure deterministic status snapshot.",
+    "trigger_on": [],
+    "max_escalations": 0
+  }
+}

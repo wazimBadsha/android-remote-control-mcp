@@ -1,0 +1,81 @@
+{
+  "name": "open_and_search_app",
+  "description": "Launch a target app, open its Search control, replace the search field placeholder with query, and capture resulting screen summary.",
+  "risk_level": "side_effect",
+  "params": {
+    "package_name": {
+      "type": "string",
+      "required": true,
+      "description": "Target Android application package id"
+    },
+    "query": {
+      "type": "string",
+      "required": true,
+      "description": "Search text to enter (<=2000 chars)"
+    },
+    "placeholder_text": {
+      "type": "string",
+      "required": false,
+      "default": "Search",
+      "description": "Existing text/placeholder to replace inside the search input"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "required": false,
+      "default": 5000,
+      "description": "Wait timeout in milliseconds (1..30000)"
+    }
+  },
+  "steps": [
+    {
+      "step_id": "open-app",
+      "tool": "android_open_app",
+      "arguments": {
+        "package_id": "{{package_name}}"
+      }
+    },
+    {
+      "step_id": "wait-search",
+      "tool": "android_wait_for_node",
+      "arguments": {
+        "by": "content_desc",
+        "value": "Search",
+        "timeout": "{{timeout_ms}}"
+      }
+    },
+    {
+      "step_id": "click-search",
+      "tool": "android_click_node",
+      "arguments": {
+        "by": "content_desc",
+        "value": "Search"
+      }
+    },
+    {
+      "step_id": "replace-query",
+      "tool": "android_type_replace_text",
+      "arguments": {
+        "by": "class_name",
+        "value": "android.widget.EditText",
+        "search": "{{placeholder_text}}",
+        "new_text": "{{query}}"
+      }
+    },
+    {
+      "step_id": "capture-results",
+      "tool": "android_get_screen_state",
+      "arguments": {
+        "include_screenshot": false,
+        "include_offscreen": true,
+        "include_hierarchy": true
+      },
+      "extract": "screen_summary"
+    }
+  ],
+  "decision_hook": {
+    "enabled": true,
+    "purpose": "Suggest a recovery hint if the target app uses a non-standard search button label.",
+    "trigger_on": ["MISSING_NODE", "UNEXPECTED_DIALOG"],
+    "max_escalations": 2
+  }
+}
