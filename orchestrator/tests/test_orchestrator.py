@@ -729,5 +729,42 @@ class TelemetryRedactionAndSmokeTests(unittest.TestCase):
             thread.join(timeout=2.0)
 
 
+    def test_settings_subpage_fails_fast_with_recovery_hint(self) -> None:
+        from orchestrator.src.runner import detect_settings_subpage
+
+        self.assertTrue(detect_settings_subpage("Storage\nFree up space\nGames\nDocuments"))
+        self.assertFalse(detect_settings_subpage("Settings\nNetwork & internet\nBattery\nApps"))
+
+        subpage = (
+            "--- window:1 type:APPLICATION pkg:com.android.settings focused:true ---\n"
+            "node_001\tTextView\tStorage\t-\t-\t0,0,400,80\ton,ena\n"
+            "node_002\tTextView\tFree up space\t-\t-\t0,100,400,180\ton,clk,ena"
+        )
+        base_transport = build_mock_settings_transport(screen_override_text=subpage)
+        seen_tools: list[str] = []
+
+        def _spy(url: str, headers: dict[str, str], payload: dict[str, object], timeout_sec: float):
+            if payload.get("method") == "tools/call":
+                seen_tools.append(str(payload["params"]["name"]))  # type: ignore[index]
+            return base_transport(url, headers, payload, timeout_sec)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = ArcMcpClient(
+                url="http://127.0.0.1:8080/mcp",
+                bearer_token="tok-subpage-guard-1234",
+                transport=_spy,
+            )
+            runner = DeterministicRunner(
+                client=client,
+                telemetry=TelemetryWriter(Path(tmp) / "t.jsonl", redactor=client.redactor),
+                ledger=AttemptLedger(Path(tmp) / "l.json"),
+            )
+            result = runner.run_smoke_settings()
+            self.assertEqual(result.status, "halted")
+            self.assertEqual(result.error_code, "MISSING_NODE")
+            self.assertIn("non-root subpage", result.error_detail or "")
+            self.assertNotIn("android_scroll_to_node", seen_tools)
+
+
 if __name__ == "__main__":
     unittest.main()

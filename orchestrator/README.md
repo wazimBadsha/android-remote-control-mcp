@@ -82,6 +82,7 @@ python -m orchestrator.src.mcp_proxy --transport http --host 127.0.0.1 --port 87
 | `stdio` `mcp_proxy.py` + `arc_screen_diff` ×2 | Tunnel | 7 RPCs ok | 10,220.82 | — | — | `14` tools, `d1` **`95.4%` reduction**, `d2` `cache_hit=true`, `token_leaked=false` |
 | **USB `stdio` `mcp_proxy.py` (`device_status_snapshot` + `arc_screen_diff` ×2)** | **USB `127.0.0.1:8080`** | **8 RPCs ok** | **821.62** | **105.39** | **118.33** | **`recommend_kotlin_port: false` (<250 ms gate!)**, `conn_opens=1`, `conn_reused=9` (**6.6× p50 / 19.1× p95 vs Tunnel**) |
 | **USB `arc_run_batch` (`open_app` + `digest` + `diff`)** | **USB `127.0.0.1:8080`** | **3/3 ok** | **242.31** | **100.17** | **118.42** | **`recommend_kotlin_port: false`**, `open_app=21.69 ms`, `conn_opens=1`, `conn_reused=15`, `0` tokens |
+| Full `stdio` E2E matrix (`runner` 6/6 + all workflows + batch + diff ×2 + export) | Tunnel (USB fallback) | 12 RPCs ok | 13,644.01 | 771.07 | 2,414.95 | `conn_opens=1`, `conn_reused=21`, `cache_hits=2`, `export` schema valid, `shell_blocked=true`, `token_leaked=false` |
 | Local Ollama `qwen2.5:3b` anti-echo (CPU-only) | Loopback | 1 call | 19,782.11 | — | — | **4.47× faster** vs `88.4s` pre-fix (`num_predict=120`, one-shot prompt), `377` local / **`0` cloud tokens**, `echoed_tools=[]` |
 
 **Approach B (Kotlin `android_run_steps`) verdict**: **Deferred / not needed** — USB `p95=118.33 ms` is less than half the `250.0 ms` threshold; remote latency was dominated by `arc-tunnel.io` WAN RTT.

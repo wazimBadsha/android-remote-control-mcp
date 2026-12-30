@@ -12,7 +12,7 @@
     "timeout_ms": {
       "type": "integer",
       "required": false,
-      "default": 5000,
+      "default": 2500,
       "description": "Wait timeout in milliseconds (1..30000)"
     }
   },
@@ -31,7 +31,17 @@
         "by": "text",
         "value": "Settings",
         "timeout": "{{timeout_ms}}"
-      }
+      },
+      "fallback_selectors": [
+        {
+          "by": "text",
+          "value": "Network & internet"
+        },
+        {
+          "by": "content_desc",
+          "value": "Search settings"
+        }
+      ]
     },
     {
       "step_id": "screen-top",

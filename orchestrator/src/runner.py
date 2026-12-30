@@ -173,6 +173,26 @@ def build_mock_settings_transport(
     return _transport
 
 
+_SETTINGS_ROOT_ANCHORS = (
+    "network & internet",
+    "connected devices",
+    "apps",
+    "notifications",
+    "battery",
+    "display",
+    "sound & vibration",
+    "security & privacy",
+    "system",
+)
+
+
+def detect_settings_subpage(screen_text: str) -> bool:
+    """Return True when Android Settings screen text lacks root anchors (subpage resume)."""
+    lowered = (screen_text or "").lower()
+    hits = sum(1 for anchor in _SETTINGS_ROOT_ANCHORS if anchor in lowered)
+    return hits < 2
+
+
 def settings_smoke_steps() -> list[StepSpec]:
     """Read-only, zero-submit 5 UI calls following initialize (6 JSONL rows total)."""
     return [
@@ -184,7 +204,7 @@ def settings_smoke_steps() -> list[StepSpec]:
         StepSpec(
             step_id="step-3-wait-settings",
             tool="android_wait_for_node",
-            arguments={"by": "text", "value": "Settings", "timeout": 5000},
+            arguments={"by": "text", "value": "Settings", "timeout": 2500},
         ),
         StepSpec(
             step_id="step-4-screen-top",
@@ -381,13 +401,57 @@ class DeterministicRunner:
             )
 
     def run_smoke_settings(self) -> RunResult:
-        result = self.run_steps(settings_smoke_steps())
-        if result.status == "ok" and result.summary["total_llm_tokens"] != 0:
-            raise PolicyViolation(
-                "LLM_BOUNDARY_VIOLATION",
-                "Read-only smoke run must emit llm_tokens=0",
+        try:
+            self.initialize_and_preflight()
+            for step in settings_smoke_steps():
+                res = self.execute_step(step)
+                if step.step_id == "step-4-screen-top" and detect_settings_subpage(res.text):
+                    msg = (
+                        "Settings opened on a non-root subpage (fewer than 2 root anchors found); "
+                        "navigate to Settings root before retrying"
+                    )
+                    self._emit(
+                        step_id="step-5-scroll-battery",
+                        tool="android_scroll_to_node",
+                        latency_ms=0.0,
+                        status="halted",
+                        error_code="MISSING_NODE",
+                    )
+                    raise PolicyViolation(
+                        "MISSING_NODE",
+                        msg,
+                        step_id="step-5-scroll-battery",
+                        details={"recovery_hint": "settings_subpage_detected"},
+                    )
+            summary = summarize_latencies(self.telemetry.records)
+            if summary["total_llm_tokens"] != 0:
+                raise PolicyViolation(
+                    "LLM_BOUNDARY_VIOLATION",
+                    "Read-only smoke run must emit llm_tokens=0",
+                )
+            return RunResult(
+                run_id=self.run_id,
+                status="ok",
+                steps_executed=len(self.telemetry.records),
+                error_code=None,
+                server_version=self.client.server_version,
+                target_kind=self.client.target_kind,
+                trace_path=str(self.telemetry.path),
+                summary=summary,
             )
-        return result
+        except (PolicyViolation, McpClientError) as exc:
+            summary = summarize_latencies(self.telemetry.records)
+            return RunResult(
+                run_id=self.run_id,
+                status="halted",
+                steps_executed=len(self.telemetry.records),
+                error_code=exc.error_code,
+                server_version=self.client.server_version,
+                target_kind=self.client.target_kind,
+                trace_path=str(self.telemetry.path),
+                summary=summary,
+                error_detail=self.client.redactor.redact_text(str(exc)),
+            )
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
