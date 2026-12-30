@@ -1,0 +1,568 @@
+"""Drop-in stdlib MCP proxy server (stdio + Streamable HTTP) over keep-alive ArcMcpClient."""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import http.server
+import json
+import os
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any, Mapping, TextIO
+
+from .gemini_decision import MAX_ESCALATIONS_CAP
+from .mcp_client import (
+    ArcMcpClient,
+    McpClientError,
+    PROTOCOL_VERSION,
+    validate_bearer_token,
+)
+from .policy import (
+    ALLOWED_BASE_TOOLS,
+    AttemptLedger,
+    PolicyViolation,
+    ToolRegistry,
+    assert_node_found,
+    compute_draft_hash,
+    inspect_screen_state,
+    is_sensitive_action,
+    resolve_tool_prefix,
+    validate_tool_call,
+)
+from .telemetry import SecretRedactor, TelemetryRecord, TelemetryWriter
+from .workflow_engine import (
+    DEFAULT_WORKFLOWS_DIR,
+    list_workflows,
+    run_workflow,
+    save_workflow,
+)
+
+PROXY_NAME = "arc-orchestrator-proxy"
+PROXY_VERSION = "0.1.0"
+MAX_HTTP_BODY_BYTES = 1024 * 1024
+MACRO_TOOLS: frozenset[str] = frozenset(
+    {
+        "arc_list_workflows",
+        "arc_run_workflow",
+        "arc_save_workflow",
+        "arc_health_check",
+    }
+)
+
+_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "android_open_app",
+        "description": "Launch an installed Android app by package_id.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["package_id"],
+            "additionalProperties": False,
+            "properties": {"package_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "android_open_uri",
+        "description": "Open a URI via Android ACTION_VIEW.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["uri"],
+            "additionalProperties": False,
+            "properties": {"uri": {"type": "string"}, "package_name": {"type": "string"}},
+        },
+    },
+    {
+        "name": "android_wait_for_node",
+        "description": "Wait for a matching UI node (timeout 1..30000 ms).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["by", "value", "timeout"],
+            "additionalProperties": False,
+            "properties": {
+                "by": {"type": "string"},
+                "value": {"type": "string"},
+                "timeout": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "android_click_node",
+        "description": "Click a UI node by node_id or selector (HITL-gated on Apply/Submit/Send/Confirm).",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "node_id": {"type": "string"},
+                "by": {"type": "string"},
+                "value": {"type": "string"},
+                "exact_match": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "android_type_replace_text",
+        "description": "Replace matched text in an editable UI node (new_text <=2000 chars).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["search", "new_text"],
+            "additionalProperties": False,
+            "properties": {
+                "node_id": {"type": "string"},
+                "by": {"type": "string"},
+                "value": {"type": "string"},
+                "exact_match": {"type": "boolean"},
+                "search": {"type": "string"},
+                "new_text": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "android_scroll_to_node",
+        "description": "Scroll container in direction until target node is visible (max 5 scrolls).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["direction"],
+            "additionalProperties": False,
+            "properties": {
+                "node_id": {"type": "string"},
+                "by": {"type": "string"},
+                "value": {"type": "string"},
+                "exact_match": {"type": "boolean"},
+                "direction": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "android_get_screen_state",
+        "description": "Read accessibility screen state (include_screenshot must be false).",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "include_screenshot": {"type": "boolean"},
+                "include_offscreen": {"type": "boolean"},
+                "include_hierarchy": {"type": "boolean"},
+                "cursor": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "arc_list_workflows",
+        "description": "List declarative 0-token JSON workflows available in the proxy.",
+        "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+    },
+    {
+        "name": "arc_run_workflow",
+        "description": "Run a named declarative workflow over keep-alive with optional bounded Gemini escalation.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["name"],
+            "additionalProperties": False,
+            "properties": {
+                "name": {"type": "string"},
+                "params": {"type": "object"},
+                "allow_side_effects": {"type": "boolean"},
+                "allow_gemini_decision": {"type": "boolean"},
+                "max_escalations": {"type": "integer"},
+                "approval_overrides": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "arc_save_workflow",
+        "description": "Validate and atomically save a declarative JSON workflow (blocks traversal and disallowed tools).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["spec"],
+            "additionalProperties": False,
+            "properties": {"spec": {"type": "object"}},
+        },
+    },
+    {
+        "name": "arc_health_check",
+        "description": "Check upstream ARC MCP connectivity, keep-alive reuse, version, and exposed shell tools.",
+        "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+    },
+]
+
+
+def _text_tool_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    return {"isError": is_error, "content": [{"type": "text", "text": text}]}
+
+
+def _rpc_result(rpc_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
+
+
+def _rpc_error(rpc_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
+
+
+class ArcMcpProxy:
+    """Thread-safe MCP proxy exposing 7 allowlisted UI tools + 4 macro tools."""
+
+    def __init__(
+        self,
+        *,
+        client: ArcMcpClient,
+        workflows_dir: str | Path = DEFAULT_WORKFLOWS_DIR,
+        telemetry_path: str | Path | None = None,
+        ledger_path: str | Path | None = None,
+        strict_tool_check: bool = True,
+    ) -> None:
+        self.client = client
+        self.workflows_dir = Path(workflows_dir)
+        tmp_dir = Path(tempfile.gettempdir())
+        self.telemetry = TelemetryWriter(
+            Path(telemetry_path) if telemetry_path else tmp_dir / "arc_proxy_telemetry.jsonl",
+            redactor=client.redactor,
+        )
+        self.ledger = AttemptLedger(
+            Path(ledger_path) if ledger_path else tmp_dir / "arc_proxy_ledger.json"
+        )
+        self.strict_tool_check = strict_tool_check
+        self._lock = threading.Lock()
+        self._registry: ToolRegistry | None = None
+        self._initialized_upstream = False
+
+    def _ensure_upstream(self) -> ToolRegistry:
+        if not self._initialized_upstream:
+            self.client.initialize()
+            self._initialized_upstream = True
+        discovered = self.client.list_tools()
+        registry = resolve_tool_prefix(discovered, strict_tool_check=self.strict_tool_check)
+        self._registry = registry
+        return registry
+
+    def _handle_health_check(self) -> dict[str, Any]:
+        try:
+            self.client.initialize()
+            self._initialized_upstream = True
+            discovered = self.client.list_tools()
+        except McpClientError as exc:
+            return _text_tool_result(
+                {
+                    "status": "error",
+                    "error_code": exc.error_code,
+                    "error_detail": self.client.redactor.redact_text(str(exc)),
+                    "target_kind": self.client.target_kind,
+                },
+                is_error=True,
+            )
+
+        shell_tools = sorted(t for t in discovered if "shell" in t.lower())
+        missing = sorted(
+            base
+            for base in ALLOWED_BASE_TOOLS
+            if not any(t == base or t.endswith(f"_{base}") for t in discovered)
+        )
+        ka = self.client._keep_alive
+        return _text_tool_result(
+            {
+                "status": "ok" if not (self.strict_tool_check and shell_tools) and not missing else "warn",
+                "server_version": self.client.server_version,
+                "target_kind": self.client.target_kind,
+                "strict_tool_check": self.strict_tool_check,
+                "tool_count": len(discovered),
+                "shell_tools_exposed": shell_tools,
+                "missing_allowlisted": missing,
+                "conn_opens": ka.connection_opens if ka else None,
+                "conn_reused": ka.reused_requests if ka else None,
+            }
+        )
+
+    def _handle_macro(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        if name == "arc_list_workflows":
+            if arguments:
+                raise PolicyViolation("INVALID_PARAMS", "arc_list_workflows takes no arguments")
+            return _text_tool_result({"workflows": list_workflows(self.workflows_dir)})
+
+        if name == "arc_save_workflow":
+            if set(arguments.keys()) != {"spec"} or not isinstance(arguments.get("spec"), dict):
+                raise PolicyViolation("INVALID_PARAMS", "arc_save_workflow requires object 'spec'")
+            saved_path = save_workflow(arguments["spec"], workflows_dir=self.workflows_dir)
+            return _text_tool_result({"saved": True, "workflow": saved_path.stem, "path": str(saved_path)})
+
+        if name == "arc_run_workflow":
+            allowed_keys = {
+                "name",
+                "params",
+                "allow_side_effects",
+                "allow_gemini_decision",
+                "max_escalations",
+                "approval_overrides",
+            }
+            extra = sorted(set(arguments.keys()) - allowed_keys)
+            if extra:
+                raise PolicyViolation("INVALID_PARAMS", f"arc_run_workflow unknown arg(s): {extra}")
+            wf_name = arguments.get("name")
+            if not isinstance(wf_name, str) or not wf_name.strip():
+                raise PolicyViolation("INVALID_PARAMS", "arc_run_workflow requires non-empty string 'name'")
+            allow_side = bool(arguments.get("allow_side_effects", False))
+            allow_gem = bool(arguments.get("allow_gemini_decision", False))
+            max_esc = arguments.get("max_escalations", MAX_ESCALATIONS_CAP)
+            if isinstance(max_esc, bool) or not isinstance(max_esc, int):
+                raise PolicyViolation("INVALID_PARAMS", "max_escalations must be an integer")
+            result = run_workflow(
+                wf_name,
+                arguments.get("params"),
+                client=self.client,
+                workflows_dir=self.workflows_dir,
+                telemetry=self.telemetry,
+                ledger=self.ledger,
+                allow_side_effects=allow_side,
+                strict_tool_check=self.strict_tool_check,
+                approval_overrides=arguments.get("approval_overrides"),
+                allow_gemini_decision=allow_gem,
+                max_escalations=max_esc,
+            )
+            return _text_tool_result(
+                self.client.redactor.redact_obj(result.to_dict()),
+                is_error=(result.status != "ok"),
+            )
+
+        if name == "arc_health_check":
+            return self._handle_health_check()
+
+        raise PolicyViolation("TOOL_NOT_ALLOWED", f"Unknown macro tool '{name}'")
+
+    def _handle_proxied_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        # Pre-network strict allowlist check BEFORE any upstream RPC call.
+        base, _, validated_args = validate_tool_call(name, arguments, registry=self._registry)
+        registry = self._ensure_upstream()
+        base, resolved, validated_args = validate_tool_call(name, validated_args, registry=registry)
+
+        if is_sensitive_action(base, validated_args):
+            node_ref = str(validated_args.get("node_id") or validated_args.get("value") or "unknown-node")
+            draft_hash = compute_draft_hash({"tool": base, "arguments": validated_args})
+            self.ledger.reserve_sensitive_action(
+                action_key=f"proxy:{base}:{node_ref}",
+                step_id=f"proxy-{base}",
+                node_id=node_ref,
+                draft_hash=draft_hash,
+                approval_hash=None,
+                max_attempts=1,
+            )
+
+        res = self.client.call_tool(resolved, validated_args)
+        if base == "android_get_screen_state":
+            inspect_screen_state(res.data if res.data is not None else res.text, step_id=f"proxy-{base}")
+        elif base in {"android_wait_for_node", "android_scroll_to_node"}:
+            assert_node_found(base, res.text, res.data, res.is_error, step_id=f"proxy-{base}")
+            inspect_screen_state(res.data if res.data is not None else res.text, step_id=f"proxy-{base}")
+
+        self.telemetry.emit(
+            TelemetryRecord(
+                run_id="proxy",
+                step_id=f"proxy-{base}",
+                tool=base,
+                latency_ms=0.0,
+                status="error" if res.is_error else "ok",
+                llm_tokens=0,
+                error_code="TOOL_CALL_ERROR" if res.is_error else None,
+                server_version=self.client.server_version,
+                target_kind=self.client.target_kind,
+            )
+        )
+        return _text_tool_result(self.client.redactor.redact_text(res.text), is_error=res.is_error)
+
+    def handle_request(self, payload: Any) -> dict[str, Any] | None:
+        """Process one JSON-RPC 2.0 request dict; return None for notifications."""
+        if not isinstance(payload, dict):
+            return _rpc_error(None, -32600, "Invalid JSON-RPC request")
+        rpc_id = payload.get("id")
+        method = payload.get("method")
+        params = payload.get("params") or {}
+        if not isinstance(method, str):
+            return _rpc_error(rpc_id, -32600, "Missing method string")
+        if method.startswith("notifications/"):
+            return None
+        if method == "initialize":
+            return _rpc_result(
+                rpc_id,
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": PROXY_NAME, "version": PROXY_VERSION},
+                },
+            )
+        if method == "tools/list":
+            return _rpc_result(rpc_id, {"tools": _TOOL_SCHEMAS})
+        if method == "tools/call":
+            if not isinstance(params, dict):
+                return _rpc_error(rpc_id, -32602, "params must be an object")
+            tool_name = params.get("name")
+            arguments = params.get("arguments") or {}
+            if not isinstance(tool_name, str) or not isinstance(arguments, dict):
+                return _rpc_error(rpc_id, -32602, "tools/call requires string 'name' and object 'arguments'")
+            with self._lock:
+                try:
+                    if tool_name in MACRO_TOOLS:
+                        res = self._handle_macro(tool_name, arguments)
+                    else:
+                        res = self._handle_proxied_tool(tool_name, arguments)
+                    return _rpc_result(rpc_id, res)
+                except (PolicyViolation, McpClientError) as exc:
+                    msg = self.client.redactor.redact_text(str(exc))
+                    return _rpc_result(
+                        rpc_id,
+                        _text_tool_result(
+                            {"status": "halted", "error_code": exc.error_code, "error_detail": msg},
+                            is_error=True,
+                        ),
+                    )
+        return _rpc_error(rpc_id, -32601, f"Method not found: {method}")
+
+
+def serve_stdio(
+    proxy: ArcMcpProxy,
+    in_stream: TextIO | None = None,
+    out_stream: TextIO | None = None,
+) -> int:
+    """Line-delimited JSON-RPC 2.0 MCP server loop over stdio."""
+    reader = in_stream or sys.stdin
+    writer = out_stream or sys.stdout
+    for line in reader:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            resp: dict[str, Any] | None = _rpc_error(None, -32700, "Parse error")
+        else:
+            resp = proxy.handle_request(payload)
+        if resp is not None:
+            writer.write(json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n")
+            writer.flush()
+    return 0
+
+
+def build_http_server(
+    proxy: ArcMcpProxy,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    bearer_token: str,
+) -> http.server.ThreadingHTTPServer:
+    """Build Streamable HTTP POST /mcp server enforcing constant-time Bearer auth."""
+    expected_token = validate_bearer_token(bearer_token)
+    expected_header = f"Bearer {expected_token}"
+
+    class _ProxyHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            if code >= 400:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path != "/mcp":
+                self._send_json(404, _rpc_error(None, -32004, "Not found"))
+                return
+            auth = self.headers.get("Authorization") or ""
+            if not hmac.compare_digest(auth, expected_header):
+                self._send_json(401, _rpc_error(None, -32001, "Unauthorized"))
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, _rpc_error(None, -32600, "Invalid Content-Length"))
+                return
+            if length < 0 or length > MAX_HTTP_BODY_BYTES:
+                self._send_json(413, _rpc_error(None, -32600, "Payload too large"))
+                return
+            raw_body = self.rfile.read(length)
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, _rpc_error(None, -32700, "Parse error"))
+                return
+            resp = proxy.handle_request(payload)
+            if resp is None:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json(200, resp)
+
+    return http.server.ThreadingHTTPServer((host, port), _ProxyHandler)
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Drop-in ARC MCP proxy server")
+    parser.add_argument("--transport", choices=("stdio", "http"), default="stdio")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--allow-non-loopback", action="store_true")
+    parser.add_argument("--workflows-dir", default=str(DEFAULT_WORKFLOWS_DIR))
+    parser.add_argument("--trace-path", default=None)
+    parser.add_argument("--ledger-path", default=None)
+    parser.add_argument("--allow-shell-discovery", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    if args.transport == "http" and args.host not in {"127.0.0.1", "localhost", "::1"} and not args.allow_non_loopback:
+        print(
+            json.dumps(
+                {
+                    "status": "halted",
+                    "error_code": "AUTH_CONFIG_ERROR",
+                    "error_detail": "Refusing non-loopback HTTP bind without --allow-non-loopback",
+                }
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        client = ArcMcpClient.from_env()
+    except McpClientError as exc:
+        print(json.dumps({"status": "halted", "error_code": exc.error_code, "error_detail": str(exc)}), file=sys.stderr)
+        return 1
+
+    proxy = ArcMcpProxy(
+        client=client,
+        workflows_dir=args.workflows_dir,
+        telemetry_path=args.trace_path,
+        ledger_path=args.ledger_path,
+        strict_tool_check=not args.allow_shell_discovery,
+    )
+    try:
+        if args.transport == "stdio":
+            return serve_stdio(proxy)
+        proxy_token = os.environ.get("ARC_PROXY_BEARER_TOKEN", "")
+        try:
+            server = build_http_server(proxy, host=args.host, port=args.port, bearer_token=proxy_token)
+        except McpClientError as exc:
+            print(json.dumps({"status": "halted", "error_code": exc.error_code, "error_detail": str(exc)}), file=sys.stderr)
+            return 1
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
