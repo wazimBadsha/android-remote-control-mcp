@@ -215,7 +215,7 @@ class McpProxyTests(unittest.TestCase):
                 r3 = conn.getresponse()
                 data = json.loads(r3.read().decode("utf-8"))
                 self.assertEqual(r3.status, 200)
-                self.assertEqual(len(data["result"]["tools"]), 11)
+                self.assertEqual(len(data["result"]["tools"]), 12)
                 conn.close()
             finally:
                 server.shutdown()

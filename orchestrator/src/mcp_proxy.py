@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Mapping, TextIO
 
@@ -23,16 +24,19 @@ from .mcp_client import (
 from .policy import (
     ALLOWED_BASE_TOOLS,
     AttemptLedger,
+    MAX_SCROLLS,
     PolicyViolation,
     ToolRegistry,
     assert_node_found,
     compute_draft_hash,
+    enforce_scroll_limit,
     inspect_screen_state,
     is_sensitive_action,
     resolve_tool_prefix,
     validate_tool_call,
 )
-from .telemetry import SecretRedactor, TelemetryRecord, TelemetryWriter
+from .screen_digest import diff_screen_states, digest_screen_state
+from .telemetry import SecretRedactor, TelemetryRecord, TelemetryWriter, summarize_latencies
 from .workflow_engine import (
     DEFAULT_WORKFLOWS_DIR,
     list_workflows,
@@ -43,11 +47,13 @@ from .workflow_engine import (
 PROXY_NAME = "arc-orchestrator-proxy"
 PROXY_VERSION = "0.1.0"
 MAX_HTTP_BODY_BYTES = 1024 * 1024
+MAX_BATCH_STEPS = 8
 MACRO_TOOLS: frozenset[str] = frozenset(
     {
         "arc_list_workflows",
         "arc_run_workflow",
         "arc_save_workflow",
+        "arc_run_batch",
         "arc_health_check",
     }
 )
@@ -181,6 +187,21 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "arc_run_batch",
+        "description": "Execute 1..8 allowlisted UI steps in one MCP round-trip over keep-alive with optional compact screen digest/diff.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["steps"],
+            "additionalProperties": False,
+            "properties": {
+                "steps": {"type": "array", "items": {"type": "object"}},
+                "stop_on_error": {"type": "boolean"},
+                "compact_screen": {"type": "boolean"},
+                "max_nodes": {"type": "integer"},
+            },
+        },
+    },
+    {
         "name": "arc_health_check",
         "description": "Check upstream ARC MCP connectivity, keep-alive reuse, version, and exposed shell tools.",
         "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
@@ -227,6 +248,7 @@ class ArcMcpProxy:
         self._lock = threading.Lock()
         self._registry: ToolRegistry | None = None
         self._initialized_upstream = False
+        self._last_screen_text: str | None = None
 
     def _ensure_upstream(self) -> ToolRegistry:
         if not self._initialized_upstream:
@@ -272,6 +294,165 @@ class ArcMcpProxy:
                 "conn_opens": ka.connection_opens if ka else None,
                 "conn_reused": ka.reused_requests if ka else None,
             }
+        )
+
+    def _handle_run_batch(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        allowed_keys = {"steps", "stop_on_error", "compact_screen", "max_nodes"}
+        extra = sorted(set(arguments.keys()) - allowed_keys)
+        if extra:
+            raise PolicyViolation("INVALID_PARAMS", f"arc_run_batch unknown arg(s): {extra}")
+        steps = arguments.get("steps")
+        if not isinstance(steps, list) or len(steps) < 1 or len(steps) > MAX_BATCH_STEPS:
+            raise PolicyViolation(
+                "INVALID_PARAMS",
+                f"arc_run_batch requires 'steps' list of length 1..{MAX_BATCH_STEPS}",
+            )
+        stop_on_error = arguments.get("stop_on_error", True)
+        compact_screen = arguments.get("compact_screen", True)
+        max_nodes = arguments.get("max_nodes", 40)
+        if not isinstance(stop_on_error, bool) or not isinstance(compact_screen, bool):
+            raise PolicyViolation("INVALID_PARAMS", "stop_on_error and compact_screen must be booleans")
+        if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or not (1 <= max_nodes <= 200):
+            raise PolicyViolation("INVALID_PARAMS", "max_nodes must be an integer in 1..200")
+
+        # Pre-network validation across ALL steps so a bad step aborts before step 1 fires.
+        allowed_step_keys = {"step_id", "tool", "arguments", "target_metadata", "approval_hash", "action_key"}
+        prevalidated: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                raise PolicyViolation("INVALID_PARAMS", f"steps[{idx}] must be an object")
+            extra_s = sorted(set(step.keys()) - allowed_step_keys)
+            if extra_s:
+                raise PolicyViolation("INVALID_PARAMS", f"steps[{idx}] unknown key(s): {extra_s}")
+            step_id = str(step.get("step_id") or f"batch-step-{idx + 1}")
+            tool = step.get("tool")
+            sargs = step.get("arguments") or {}
+            base, _, clean_args = validate_tool_call(tool, sargs, registry=self._registry, step_id=step_id)
+            prevalidated.append((step_id, base, clean_args, step))
+
+        registry = self._ensure_upstream()
+        results: list[dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
+        scroll_total = 0
+        prev_screen: str | None = None
+        overall_status = "ok"
+        first_error_code: str | None = None
+        first_error_detail: str | None = None
+
+        for step_id, base, clean_args, raw_step in prevalidated:
+            t0 = time.perf_counter()
+            try:
+                base, resolved, validated_args = validate_tool_call(
+                    base, clean_args, registry=registry, step_id=step_id
+                )
+                if base == "android_scroll_to_node":
+                    enforce_scroll_limit(scroll_total + 1, MAX_SCROLLS, step_id=step_id)
+                if is_sensitive_action(base, validated_args, raw_step.get("target_metadata")):
+                    node_ref = str(validated_args.get("node_id") or validated_args.get("value") or "unknown-node")
+                    draft_hash = compute_draft_hash({"tool": base, "arguments": validated_args})
+                    self.ledger.reserve_sensitive_action(
+                        action_key=str(raw_step.get("action_key") or f"batch:{step_id}:{node_ref}"),
+                        step_id=step_id,
+                        node_id=node_ref,
+                        draft_hash=draft_hash,
+                        approval_hash=raw_step.get("approval_hash"),
+                        max_attempts=1,
+                    )
+
+                res = self.client.call_tool(resolved, validated_args)
+                if base == "android_get_screen_state":
+                    inspect_screen_state(res.data if res.data is not None else res.text, step_id=step_id)
+                elif base in {"android_wait_for_node", "android_scroll_to_node"}:
+                    used = assert_node_found(base, res.text, res.data, res.is_error, step_id=step_id)
+                    if base == "android_scroll_to_node":
+                        scroll_total += max(1, used)
+                        enforce_scroll_limit(scroll_total, MAX_SCROLLS, step_id=step_id)
+                    inspect_screen_state(res.data if res.data is not None else res.text, step_id=step_id)
+                elif res.is_error:
+                    raise PolicyViolation("TOOL_CALL_ERROR", f"{base} returned error state", step_id=step_id)
+
+                safe_text = self.client.redactor.redact_text(res.text)
+                step_entry: dict[str, Any] = {"step_id": step_id, "tool": base, "status": "ok"}
+                if base == "android_get_screen_state":
+                    if compact_screen:
+                        if prev_screen is None:
+                            step_entry["screen"] = digest_screen_state(
+                                safe_text, max_nodes=max_nodes, redactor=self.client.redactor
+                            )
+                        else:
+                            step_entry["screen"] = diff_screen_states(
+                                prev_screen, safe_text, max_changes=max_nodes, redactor=self.client.redactor
+                            )
+                    else:
+                        step_entry["text"] = safe_text
+                    prev_screen = safe_text
+                    self._last_screen_text = safe_text
+                else:
+                    step_entry["text"] = safe_text[:300]
+
+                latency = (time.perf_counter() - t0) * 1000.0
+                rec = self.telemetry.emit(
+                    TelemetryRecord(
+                        run_id="batch",
+                        step_id=step_id,
+                        tool=base,
+                        latency_ms=latency,
+                        status="ok",
+                        llm_tokens=0,
+                        error_code=None,
+                        server_version=self.client.server_version,
+                        target_kind=self.client.target_kind,
+                    )
+                )
+                records.append(rec)
+                step_entry["latency_ms"] = rec["latency_ms"]
+                results.append(step_entry)
+            except (PolicyViolation, McpClientError) as exc:
+                latency = (time.perf_counter() - t0) * 1000.0
+                safe_err = self.client.redactor.redact_text(str(exc))
+                rec = self.telemetry.emit(
+                    TelemetryRecord(
+                        run_id="batch",
+                        step_id=step_id,
+                        tool=base,
+                        latency_ms=latency,
+                        status="halted",
+                        llm_tokens=0,
+                        error_code=exc.error_code,
+                        server_version=self.client.server_version,
+                        target_kind=self.client.target_kind,
+                    )
+                )
+                records.append(rec)
+                results.append(
+                    {
+                        "step_id": step_id,
+                        "tool": base,
+                        "status": "halted",
+                        "error_code": exc.error_code,
+                        "error_detail": safe_err,
+                        "latency_ms": rec["latency_ms"],
+                    }
+                )
+                overall_status = "halted"
+                if first_error_code is None:
+                    first_error_code = exc.error_code
+                    first_error_detail = safe_err
+                if stop_on_error:
+                    break
+
+        payload_out = {
+            "status": overall_status,
+            "steps_executed": len(results),
+            "total_llm_tokens": 0,
+            "error_code": first_error_code,
+            "error_detail": first_error_detail,
+            "results": results,
+            "telemetry_summary": summarize_latencies(records),
+        }
+        return _text_tool_result(
+            self.client.redactor.redact_obj(payload_out),
+            is_error=(overall_status != "ok"),
         )
 
     def _handle_macro(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -323,6 +504,9 @@ class ArcMcpProxy:
                 self.client.redactor.redact_obj(result.to_dict()),
                 is_error=(result.status != "ok"),
             )
+
+        if name == "arc_run_batch":
+            return self._handle_run_batch(arguments)
 
         if name == "arc_health_check":
             return self._handle_health_check()
