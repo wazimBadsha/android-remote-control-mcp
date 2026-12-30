@@ -11,6 +11,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .gemini_decision import (
+    GeminiDecisionClient,
+    GeminiDecisionError,
+    MAX_ESCALATIONS_CAP,
+)
 from .mcp_client import ArcMcpClient, McpClientError
 from .policy import (
     ALLOWED_BASE_TOOLS,
@@ -21,6 +26,7 @@ from .policy import (
 from .runner import DeterministicRunner, StepSpec
 from .telemetry import (
     SecretRedactor,
+    TelemetryRecord,
     TelemetryWriter,
     summarize_latencies,
 )
@@ -137,6 +143,7 @@ class WorkflowRunResult:
     extracted: dict[str, Any] = field(default_factory=dict)
     telemetry_summary: dict[str, Any] = field(default_factory=dict)
     decision_hook: dict[str, Any] | None = None
+    decisions: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -154,6 +161,7 @@ class WorkflowRunResult:
             "extracted": self.extracted,
             "telemetry_summary": self.telemetry_summary,
             "decision_hook": self.decision_hook,
+            "decisions": self.decisions,
         }
 
 
@@ -623,8 +631,11 @@ def run_workflow(
     strict_tool_check: bool = True,
     approval_overrides: Mapping[str, str] | None = None,
     run_id: str | None = None,
+    allow_gemini_decision: bool = False,
+    decision_client: GeminiDecisionClient | None = None,
+    max_escalations: int = MAX_ESCALATIONS_CAP,
 ) -> WorkflowRunResult:
-    """Execute a validated declarative workflow over ArcMcpClient (0 LLM tokens)."""
+    """Execute a validated declarative workflow over ArcMcpClient with optional bounded Gemini escalation."""
     spec = workflow if isinstance(workflow, WorkflowSpec) else load_workflow(workflow, workflows_dir)
     active_run_id = run_id or f"wf-{uuid.uuid4().hex[:12]}"
     redactor: SecretRedactor = client.redactor
@@ -668,7 +679,45 @@ def run_workflow(
 
     step_outputs: list[dict[str, Any]] = []
     extracted: dict[str, Any] = {}
+    decisions: list[dict[str, Any]] = []
     approvals = dict(approval_overrides or {})
+    escalations_used = 0
+    hook_cap = spec.decision_hook.max_escalations if (spec.decision_hook and spec.decision_hook.enabled) else 0
+    effective_cap = min(max(0, int(max_escalations)), hook_cap, MAX_ESCALATIONS_CAP)
+
+    def _maybe_escalate(trigger_code: str, context_text: str, step_label: str) -> None:
+        nonlocal escalations_used
+        if not allow_gemini_decision or not spec.decision_hook or not spec.decision_hook.enabled:
+            return
+        if trigger_code not in spec.decision_hook.trigger_on:
+            return
+        if escalations_used >= effective_cap:
+            raise PolicyViolation(
+                "MAX_ESCALATIONS_EXCEEDED",
+                f"Gemini escalation cap ({effective_cap}) reached for '{spec.name}'",
+                step_id=step_label,
+            )
+        escalations_used += 1
+        dclient = decision_client or GeminiDecisionClient.from_env(redactor=redactor)
+        outcome = dclient.decide(
+            purpose=spec.decision_hook.purpose,
+            untrusted_context=context_text,
+            trigger_code=trigger_code,
+        )
+        writer.emit(
+            TelemetryRecord(
+                run_id=active_run_id,
+                step_id=f"decision-{escalations_used}-{step_label}",
+                tool="gemini_decision",
+                latency_ms=outcome.latency_ms,
+                status="ok",
+                llm_tokens=outcome.total_tokens,
+                error_code=None,
+                server_version=client.server_version,
+                target_kind=client.target_kind,
+            )
+        )
+        decisions.append(outcome.to_dict())
 
     try:
         runner.initialize_and_preflight()
@@ -698,6 +747,12 @@ def run_workflow(
             if wstep.extract == "notifications":
                 kw = str(bound_params.get(wstep.filter_param, "")) if wstep.filter_param else ""
                 extracted["notifications"] = extract_status_bar_notifications(safe_text, keyword=kw)
+                if allow_gemini_decision and extracted["notifications"]["count"] > 0:
+                    _maybe_escalate(
+                        "TRIAGE",
+                        json.dumps(extracted["notifications"], ensure_ascii=False),
+                        wstep.step_id,
+                    )
             elif wstep.extract == "screen_summary":
                 extracted["screen_summary"] = _extract_screen_summary(safe_text)
 
@@ -717,8 +772,38 @@ def run_workflow(
             extracted=extracted,
             telemetry_summary=summary,
             decision_hook=hook_info,
+            decisions=decisions,
         )
-    except (PolicyViolation, McpClientError) as exc:
+    except (PolicyViolation, McpClientError, GeminiDecisionError) as exc:
+        if (
+            allow_gemini_decision
+            and isinstance(exc, PolicyViolation)
+            and spec.decision_hook
+            and spec.decision_hook.enabled
+            and exc.error_code in spec.decision_hook.trigger_on
+            and escalations_used < effective_cap
+        ):
+            try:
+                _maybe_escalate(
+                    exc.error_code,
+                    redactor.redact_text(str(exc)),
+                    exc.step_id or "workflow",
+                )
+            except (PolicyViolation, GeminiDecisionError) as d_exc:
+                writer.emit(
+                    TelemetryRecord(
+                        run_id=active_run_id,
+                        step_id=f"decision-{escalations_used}-error",
+                        tool="gemini_decision",
+                        latency_ms=0.0,
+                        status="halted",
+                        llm_tokens=0,
+                        error_code=d_exc.error_code,
+                        server_version=client.server_version,
+                        target_kind=client.target_kind,
+                    )
+                )
+                exc = d_exc
         summary = summarize_latencies(writer.records)
         return WorkflowRunResult(
             workflow=spec.name,
@@ -735,4 +820,5 @@ def run_workflow(
             extracted=extracted,
             telemetry_summary=summary,
             decision_hook=hook_info,
+            decisions=decisions,
         )
